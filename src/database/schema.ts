@@ -604,3 +604,111 @@ export type CeSessionRecord = typeof ceSessions.$inferSelect;
 export type CeSessionItemRecord = typeof ceSessionItems.$inferSelect;
 export type AssessmentResultRecord = typeof assessmentResults.$inferSelect;
 export type CeRevisionRecord = typeof ceRevisions.$inferSelect;
+
+/**
+ * Placement Prep: configured DSA sheet (e.g. Striver SDE Sheet).
+ */
+export const dsaSheets = pgTable('dsa_sheets', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  code: text('code').notNull().unique(),
+  title: text('title').notNull(),
+  sourceLabel: text('source_label').notNull(),
+  isFixture: boolean('is_fixture').notNull().default(false),
+  startDate: date('start_date', { mode: 'string' }).notNull(),
+  targetDate: date('target_date', { mode: 'string' }).notNull(),
+  timedSetTargetPct: integer('timed_set_target_pct').notNull().default(70),
+  createdAt: timestamp('created_at', { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+/**
+ * Individual problems within a configured DSA sheet.
+ */
+export const dsaProblems = pgTable(
+  'dsa_problems',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    sheetId: uuid('sheet_id')
+      .notNull()
+      .references(() => dsaSheets.id, { onDelete: 'cascade' }),
+    problemCode: text('problem_code').notNull().unique(),
+    section: text('section').notNull(),
+    position: integer('position').notNull(),
+    title: text('title').notNull(),
+    sourceUrl: text('source_url').notNull(),
+    milestoneId: uuid('milestone_id').references(() => milestones.id, {
+      onDelete: 'set null',
+    }),
+    flaggedForRevisit: boolean('flagged_for_revisit').notNull().default(false),
+  },
+  (table) => [
+    uniqueIndex('dsa_problems_sheet_section_pos_idx').on(
+      table.sheetId,
+      table.section,
+      table.position,
+    ),
+  ],
+);
+
+/**
+ * Idempotent DSA study burst / timed set sessions.
+ */
+export const dsaSessions = pgTable('dsa_sessions', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  sheetId: uuid('sheet_id')
+    .notNull()
+    .references(() => dsaSheets.id, { onDelete: 'cascade' }),
+  actualDate: date('actual_date', { mode: 'string' }).notNull(),
+  recordedAt: timestamp('recorded_at', { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  isTimedSet: boolean('is_timed_set').notNull().default(false),
+  timedScorePct: integer('timed_score_pct'),
+  note: text('note'),
+  clientRequestId: text('client_request_id').notNull().unique(),
+  inputHash: text('input_hash').notNull(),
+});
+
+/**
+ * Individual problem attempts (manual or imported) with import deduplication.
+ */
+export const dsaAttempts = pgTable(
+  'dsa_attempts',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    sessionId: uuid('session_id').references(() => dsaSessions.id, {
+      onDelete: 'cascade',
+    }),
+    problemId: uuid('problem_id')
+      .notNull()
+      .references(() => dsaProblems.id, { onDelete: 'cascade' }),
+    actualDate: date('actual_date', { mode: 'string' }).notNull(),
+    recordedAt: timestamp('recorded_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    outcome: text('outcome').notNull(),
+    isRevisit: boolean('is_revisit').notNull().default(false),
+    importSource: text('import_source'),
+    externalRef: text('external_ref'),
+  },
+  (table) => [
+    check(
+      'dsa_attempts_outcome_check',
+      sql`${table.outcome} IN ('attempted', 'solved_with_help', 'solved_independently')`,
+    ),
+    uniqueIndex('dsa_attempts_import_dedupe_idx')
+      .on(table.importSource, table.externalRef)
+      .where(
+        sql`${table.importSource} IS NOT NULL AND ${table.externalRef} IS NOT NULL`,
+      ),
+  ],
+);
+
+export type DsaSheetRecord = typeof dsaSheets.$inferSelect;
+export type DsaProblemRecord = typeof dsaProblems.$inferSelect;
+export type DsaSessionRecord = typeof dsaSessions.$inferSelect;
+export type DsaAttemptRecord = typeof dsaAttempts.$inferSelect;
