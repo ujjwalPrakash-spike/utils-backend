@@ -7,14 +7,18 @@ import helmet from 'helmet';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
-import { OwnerAlreadyProvisionedError } from '../src/auth/auth.repository';
+import {
+  AuthRepository,
+  OwnerAlreadyProvisionedError,
+} from '../src/auth/auth.repository';
 import { AuthService } from '../src/auth/auth.service';
 import { AppConfigService } from '../src/config/app-config.service';
 import { DatabaseService } from '../src/database/database.service';
 import { runMigrations, getDbOptionsFromEnv } from '../src/database/migrate';
 import { ownerCredentials, sessions } from '../src/database/schema';
+import { assertTestDatabase, resolveTestDatabaseName } from './test-db.helper';
 
-const TEST_DB = process.env.POSTGRES_TEST_DB ?? 'dockstation_test';
+const TEST_DB = resolveTestDatabaseName();
 process.env.POSTGRES_DB = TEST_DB;
 process.env.NODE_ENV = 'test';
 process.env.LOGIN_THROTTLE_LIMIT = '10';
@@ -65,6 +69,7 @@ describe('Single-owner authentication (e2e)', () => {
   });
 
   beforeEach(async () => {
+    assertTestDatabase(process.env.POSTGRES_DB);
     app = await createTestApp();
     database = app.get(DatabaseService);
     authService = app.get(AuthService);
@@ -284,5 +289,66 @@ describe('Single-owner authentication (e2e)', () => {
       .post('/auth/login')
       .send({ password: 'wrong-password-12345' })
       .expect(429);
+  });
+
+  it('sets Cache-Control: no-store on authenticated responses and auth endpoints', async () => {
+    await authService.provisionOwner(INITIAL_PASSWORD);
+
+    const loginRes = await request(app.getHttpServer())
+      .post('/auth/login')
+      .send({ password: INITIAL_PASSWORD })
+      .expect(200);
+    expect(loginRes.headers['cache-control']).toBe('no-store');
+    const cookie = extractCookie(loginRes.headers['set-cookie']);
+
+    const meRes = await request(app.getHttpServer())
+      .get('/auth/me')
+      .set('Cookie', cookie)
+      .expect(200);
+    expect(meRes.headers['cache-control']).toBe('no-store');
+
+    const rootRes = await request(app.getHttpServer())
+      .get('/')
+      .set('Cookie', cookie)
+      .expect(200);
+    expect(rootRes.headers['cache-control']).toBe('no-store');
+
+    const logoutRes = await request(app.getHttpServer())
+      .post('/auth/logout')
+      .set('Cookie', cookie)
+      .expect(200);
+    expect(logoutRes.headers['cache-control']).toBe('no-store');
+  });
+
+  it('prevents an old-credential login from leaving an active session after password reset', async () => {
+    const owner = await authService.provisionOwner(INITIAL_PASSWORD);
+    const authRepo = app.get(AuthRepository);
+
+    // Reset completes before session issuance finishes
+    await authService.resetOwnerPassword(RESET_PASSWORD);
+    const staleSession = await authRepo.createSessionIfCredentialUnchanged({
+      expectedPasswordHash: owner.passwordHash,
+      expectedUpdatedAt: owner.updatedAt,
+      tokenDigest: 'stale-digest',
+      deviceLabel: 'Stale-Device',
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    expect(staleSession).toBeNull();
+
+    // Concurrent login(old) vs resetOwnerPassword(new) cannot leave an active session
+    await Promise.allSettled([
+      authService.login(INITIAL_PASSWORD, 'Concurrent-Device'),
+      authService.resetOwnerPassword('dockstation-test-password-3'),
+    ]);
+
+    const activeSessions = await database.db.select().from(sessions);
+    const usable = activeSessions.filter((s) => s.revokedAt === null);
+    expect(usable).toHaveLength(0);
+  });
+
+  it('refuses to clean or reseed a non-test database', () => {
+    expect(() => assertTestDatabase('dockstation')).toThrow(
+      /Refusing to clean or reseed non-test database/,
+    );
   });
 });

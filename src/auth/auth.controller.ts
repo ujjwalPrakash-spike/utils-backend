@@ -3,6 +3,7 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Post,
@@ -34,6 +35,7 @@ export class AuthController {
   @UseGuards(ThrottlerGuard)
   @Post('login')
   @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
   async login(
     @Body() body: unknown,
     @Req() req: Request,
@@ -69,6 +71,7 @@ export class AuthController {
   }
 
   @Get('me')
+  @Header('Cache-Control', 'no-store')
   me(@CurrentSession() session: SessionRecord) {
     return {
       authenticated: true,
@@ -84,6 +87,7 @@ export class AuthController {
 
   @Post('logout')
   @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
   async logout(
     @CurrentSession() session: SessionRecord,
     @Res({ passthrough: true }) res: Response,

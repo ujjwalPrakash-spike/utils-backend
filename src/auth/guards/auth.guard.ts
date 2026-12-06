@@ -5,6 +5,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import type { Response } from 'express';
 import { AppConfigService } from '../../config/app-config.service';
 import { IS_PUBLIC_KEY } from '../auth.constants';
 import { AuthService } from '../auth.service';
@@ -41,6 +42,8 @@ export class AuthGuard implements CanActivate {
     }
 
     request.session = session;
+    const response = context.switchToHttp().getResponse<Response>();
+    response.setHeader('Cache-Control', 'no-store');
     return true;
   }
 }

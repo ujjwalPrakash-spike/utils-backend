@@ -85,20 +85,42 @@ export class AuthRepository {
     });
   }
 
-  async createSession(params: {
+  async createSessionIfCredentialUnchanged(params: {
+    expectedPasswordHash: string;
+    expectedUpdatedAt: Date;
     tokenDigest: string;
     deviceLabel: string | null;
     expiresAt: Date;
-  }): Promise<SessionRecord> {
-    const rows = await this.database.db
-      .insert(sessions)
-      .values({
-        tokenDigest: params.tokenDigest,
-        deviceLabel: params.deviceLabel,
-        expiresAt: params.expiresAt,
-      })
-      .returning();
-    return rows[0];
+  }): Promise<SessionRecord | null> {
+    return this.database.db.transaction(async (tx) => {
+      const rows = await tx
+        .select({
+          passwordHash: ownerCredentials.passwordHash,
+          updatedAt: ownerCredentials.updatedAt,
+        })
+        .from(ownerCredentials)
+        .where(eq(ownerCredentials.id, OWNER_SINGLETON_ID))
+        .for('share');
+
+      const current = rows[0];
+      if (
+        !current ||
+        current.passwordHash !== params.expectedPasswordHash ||
+        current.updatedAt.getTime() !== params.expectedUpdatedAt.getTime()
+      ) {
+        return null;
+      }
+
+      const inserted = await tx
+        .insert(sessions)
+        .values({
+          tokenDigest: params.tokenDigest,
+          deviceLabel: params.deviceLabel,
+          expiresAt: params.expiresAt,
+        })
+        .returning();
+      return inserted[0];
+    });
   }
 
   async findActiveSessionByDigest(

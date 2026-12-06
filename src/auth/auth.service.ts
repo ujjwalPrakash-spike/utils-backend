@@ -38,11 +38,18 @@ export class AuthService {
     const expiresAt = new Date(Date.now() + this.config.sessionTtlMs);
     const deviceLabel = this.normalizeDeviceLabel(rawDeviceLabel);
 
-    const session = await this.authRepository.createSession({
-      tokenDigest,
-      deviceLabel,
-      expiresAt,
-    });
+    const session =
+      await this.authRepository.createSessionIfCredentialUnchanged({
+        expectedPasswordHash: owner.passwordHash,
+        expectedUpdatedAt: owner.updatedAt,
+        tokenDigest,
+        deviceLabel,
+        expiresAt,
+      });
+
+    if (!session) {
+      throw new UnauthorizedException('Invalid credentials');
+    }
 
     return { rawToken, session };
   }
