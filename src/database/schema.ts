@@ -801,3 +801,38 @@ export const socialPlans = pgTable(
 export type PersonRecord = typeof people.$inferSelect;
 export type SocialEntryRecord = typeof socialEntries.$inferSelect;
 export type SocialPlanRecord = typeof socialPlans.$inferSelect;
+
+/**
+ * Cached Weekly Review briefings keyed by local as-of date, privacy mode, and facts hash.
+ */
+export const weeklyReviews = pgTable(
+  'weekly_reviews',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    weekStart: date('week_start', { mode: 'string' }).notNull(),
+    asOfDate: date('as_of_date', { mode: 'string' }).notNull(),
+    privacy: boolean('privacy').notNull().default(false),
+    factsHash: text('facts_hash').notNull(),
+    metricsPayload: jsonb('metrics_payload')
+      .$type<Record<string, unknown>>()
+      .notNull(),
+    proseBriefing: text('prose_briefing'),
+    proseStatus: text('prose_status').notNull().default('deterministic_only'),
+    calculatedAt: timestamp('calculated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('weekly_reviews_cache_key_idx').on(
+      table.asOfDate,
+      table.privacy,
+      table.factsHash,
+    ),
+    check(
+      'weekly_reviews_prose_status_check',
+      sql`${table.proseStatus} IN ('deterministic_only', 'refreshing', 'ready', 'failed')`,
+    ),
+  ],
+);
+
+export type WeeklyReviewRecord = typeof weeklyReviews.$inferSelect;
