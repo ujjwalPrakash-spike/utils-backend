@@ -18,6 +18,7 @@ import {
   milestones,
   milestoneSchedule,
   planVersions,
+  type PlanVersionRecord,
   progressEntries,
   scheduleProposals,
 } from '../database/schema';
@@ -973,98 +974,14 @@ export class PlanningService {
         }
       }
 
-      // 5. Flip current head and insert new approved snapshot
-      await tx
-        .update(planVersions)
-        .set({ isCurrent: false })
-        .where(eq(planVersions.id, currentHead.id));
-
-      const [newVersion] = await tx
-        .insert(planVersions)
-        .values({
-          versionNumber: currentHead.versionNumber + 1,
-          kind: 'approved',
-          parentVersionId: currentHead.id,
-          isCurrent: true,
-          approvalReason: input.approvalReason,
-        })
-        .returning();
-
-      const oldSchedByMilestoneId = new Map(
-        snapshot.schedules.map((s) => [s.milestoneId, s]),
-      );
-      const scheduledByMilestoneId = new Map(
-        output.milestones.map((s) => [s.milestoneId, s]),
-      );
-
-      const newScheduleRows = snapshot.milestones
-        .filter((m) => oldSchedByMilestoneId.has(m.id))
-        .map((m) => {
-          const oldSched = oldSchedByMilestoneId.get(m.id)!;
-          const nextSched = scheduledByMilestoneId.get(m.id)!;
-          return {
-            planVersionId: newVersion.id,
-            milestoneId: m.id,
-            startDate: nextSched.startDate,
-            dueDate: nextSched.dueDate,
-            originalEstimateDays: oldSched.originalEstimateDays,
-            remainingEstimateDays: String(nextSched.remainingEstimateDays),
-            remainingEstimateAppliesAt: oldSched.remainingEstimateAppliesAt,
-            policy: oldSched.policy,
-            allocatedDays: nextSched.allocatedDays,
-          };
-        });
-
-      for (const add of additions) {
-        newScheduleRows.push({
-          planVersionId: newVersion.id,
-          milestoneId: add.milestoneId,
-          startDate: add.startDate,
-          dueDate: add.dueDate,
-          originalEstimateDays: String(add.estimateDays),
-          remainingEstimateDays: String(add.estimateDays),
-          remainingEstimateAppliesAt: null,
-          policy: 'movable',
-          allocatedDays: add.allocatedDays,
-        });
-      }
-
-      if (newScheduleRows.length > 0) {
-        await tx.insert(milestoneSchedule).values(newScheduleRows);
-      }
-
-      for (const add of additions) {
-        await tx
-          .update(ceRevisions)
-          .set({
-            status: 'approved',
-            approvedDate: add.dueDate,
-            updatedAt: new Date(),
-          })
-          .where(eq(ceRevisions.id, add.ceRevisionId));
-      }
-
-      if (snapshot.dependencies.length > 0) {
-        await tx.insert(milestoneDependencies).values(
-          snapshot.dependencies.map((d) => ({
-            planVersionId: newVersion.id,
-            predecessorId: d.predecessorId,
-            successorId: d.successorId,
-          })),
-        );
-      }
-
-      const consumedContingencySet = new Set(output.consumedContingencyDates);
-      await tx.insert(dayCapacity).values(
-        snapshot.capacities.map((c) => ({
-          planVersionId: newVersion.id,
-          date: c.date,
-          capacityUnits: c.capacityUnits,
-          purpose: c.purpose,
-          consumedAsContingency:
-            c.consumedAsContingency || consumedContingencySet.has(c.date),
-        })),
-      );
+      // 5. Flip current head and insert new approved snapshot via shared helper
+      const newVersion = await this.commitApprovedPlanVersionInTx(tx, {
+        currentHead,
+        snapshot,
+        output,
+        approvalReason: input.approvalReason,
+        additions,
+      });
 
       const now = new Date();
       await tx
@@ -1250,6 +1167,127 @@ export class PlanningService {
         purpose: c.purpose as DayPurpose,
       })),
     };
+  }
+
+  /**
+   * Shared transactional helper for committing an approved plan version snapshot.
+   * Reused by both PlanningService.approveProposal and HagenService.approveProposal.
+   */
+  async commitApprovedPlanVersionInTx(
+    tx: DrizzleDatabase,
+    params: {
+      currentHead: PlanVersionRecord;
+      snapshot: PlanSnapshotData;
+      output: SchedulerOutput;
+      approvalReason: string;
+      additions?: Array<{
+        ceRevisionId: string;
+        milestoneId: string;
+        startDate: string;
+        dueDate: string;
+        estimateDays: number;
+        allocatedDays: Record<string, number>;
+      }>;
+      freedDates?: string[];
+    },
+  ): Promise<PlanVersionRecord> {
+    const { currentHead, snapshot, output, approvalReason } = params;
+    const additions = params.additions ?? [];
+    const freedSet = new Set(params.freedDates ?? []);
+
+    await tx
+      .update(planVersions)
+      .set({ isCurrent: false })
+      .where(eq(planVersions.id, currentHead.id));
+
+    const [newVersion] = await tx
+      .insert(planVersions)
+      .values({
+        versionNumber: currentHead.versionNumber + 1,
+        kind: 'approved',
+        parentVersionId: currentHead.id,
+        isCurrent: true,
+        approvalReason,
+      })
+      .returning();
+
+    const oldSchedByMilestoneId = new Map(
+      snapshot.schedules.map((s) => [s.milestoneId, s]),
+    );
+    const scheduledByMilestoneId = new Map(
+      output.milestones.map((s) => [s.milestoneId, s]),
+    );
+
+    const newScheduleRows = snapshot.milestones
+      .filter((m) => oldSchedByMilestoneId.has(m.id))
+      .map((m) => {
+        const oldSched = oldSchedByMilestoneId.get(m.id)!;
+        const nextSched = scheduledByMilestoneId.get(m.id)!;
+        return {
+          planVersionId: newVersion.id,
+          milestoneId: m.id,
+          startDate: nextSched.startDate,
+          dueDate: nextSched.dueDate,
+          originalEstimateDays: oldSched.originalEstimateDays,
+          remainingEstimateDays: String(nextSched.remainingEstimateDays),
+          remainingEstimateAppliesAt: oldSched.remainingEstimateAppliesAt,
+          policy: oldSched.policy,
+          allocatedDays: nextSched.allocatedDays,
+        };
+      });
+
+    for (const add of additions) {
+      newScheduleRows.push({
+        planVersionId: newVersion.id,
+        milestoneId: add.milestoneId,
+        startDate: add.startDate,
+        dueDate: add.dueDate,
+        originalEstimateDays: String(add.estimateDays),
+        remainingEstimateDays: String(add.estimateDays),
+        remainingEstimateAppliesAt: null,
+        policy: 'movable',
+        allocatedDays: add.allocatedDays,
+      });
+    }
+
+    if (newScheduleRows.length > 0) {
+      await tx.insert(milestoneSchedule).values(newScheduleRows);
+    }
+
+    for (const add of additions) {
+      await tx
+        .update(ceRevisions)
+        .set({
+          status: 'approved',
+          approvedDate: add.dueDate,
+          updatedAt: new Date(),
+        })
+        .where(eq(ceRevisions.id, add.ceRevisionId));
+    }
+
+    if (snapshot.dependencies.length > 0) {
+      await tx.insert(milestoneDependencies).values(
+        snapshot.dependencies.map((d) => ({
+          planVersionId: newVersion.id,
+          predecessorId: d.predecessorId,
+          successorId: d.successorId,
+        })),
+      );
+    }
+
+    const consumedContingencySet = new Set(output.consumedContingencyDates);
+    await tx.insert(dayCapacity).values(
+      snapshot.capacities.map((c) => ({
+        planVersionId: newVersion.id,
+        date: c.date,
+        capacityUnits: freedSet.has(c.date) ? '0' : c.capacityUnits,
+        purpose: freedSet.has(c.date) ? 'unavailable' : c.purpose,
+        consumedAsContingency:
+          c.consumedAsContingency || consumedContingencySet.has(c.date),
+      })),
+    );
+
+    return newVersion;
   }
 
   getRemainingCapacityHalfUnitsMap(

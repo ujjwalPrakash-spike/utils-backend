@@ -663,4 +663,99 @@ describe('Hagen and Weekly Review (e2e)', () => {
     expect(staleRun.run.status).toBe('failed');
     expect(staleRun.run.errorCategory).toBe('stale_facts');
   });
+
+  it('resolves Friday from plain text without targetDates, asks clarification when ambiguous, and durably triggers Hagen on CE chapter completion across restart', async () => {
+    // 1. Plain text only ("Can I keep Friday free?" on Monday 2026-12-07 -> Friday 2026-12-11)
+    const plainRes = await request(app.getHttpServer())
+      .post('/hagen/runs')
+      .set('Cookie', authCookie)
+      .send({
+        trigger: 'free_text',
+        originalRequest: 'Can I keep Friday free?',
+        runInline: true,
+      })
+      .expect(202);
+    const plainBody = plainRes.body as {
+      proposals: Array<{ options: Array<{ datesFreed: string[] }> }>;
+    };
+    expect(plainBody.proposals).toHaveLength(1);
+    expect(plainBody.proposals[0].options[0].datesFreed).toEqual([
+      '2026-12-11',
+    ]);
+
+    // 2. Ambiguous request asks concise clarification without creating a proposal
+    const ambigRes = await request(app.getHttpServer())
+      .post('/hagen/runs')
+      .set('Cookie', authCookie)
+      .send({
+        trigger: 'free_text',
+        originalRequest: 'Can I keep a day free soon?',
+        runInline: true,
+      })
+      .expect(202);
+    expect(ambigRes.body).toMatchObject({
+      run: {
+        status: 'completed',
+        validatedOutput: { needsClarification: true },
+      },
+      proposals: [],
+    });
+
+    // 3. Completing a CE chapter durably creates a chapter_completed Hagen run & survives restart
+    const ch = (
+      await request(app.getHttpServer())
+        .post('/ce/chapters')
+        .set('Cookie', authCookie)
+        .send({
+          subject: 'Geotech',
+          chapterOrder: 1,
+          code: 'CE-P21-1',
+          title: 'Phase Transitions',
+          syllabusScope: 'Three-phase system',
+          milestoneCode: 'CE-M1',
+        })
+        .expect(201)
+    ).body as { id: string };
+
+    await request(app.getHttpServer())
+      .post(`/ce/chapters/${ch.id}/assignments`)
+      .set('Cookie', authCookie)
+      .send({
+        kind: 'workbook',
+        resourceName: 'WB1',
+        targetCount: 5,
+        completedCount: 5,
+      })
+      .expect(201);
+
+    const comp = (
+      await request(app.getHttpServer())
+        .post(`/ce/chapters/${ch.id}/complete`)
+        .set('Cookie', authCookie)
+        .send({ actualDate: '2026-12-11', intervalDays: 3 })
+        .expect(200)
+    ).body as { proposalId: string; hagenRunId: string };
+    expect(comp.hagenRunId).toBeTruthy();
+
+    // Restart app before worker runs -> durable trigger survives and reuses Phase 3 proposal
+    const geminiCallsBefore = fakeGemini.capturedRequests.length;
+    await app.close();
+    app = await createTestApp(fakeClock, fakeGemini);
+    const restartedHagen = app.get(HagenService);
+
+    await restartedHagen.tickWorker();
+    const runStatus = (
+      await request(app.getHttpServer())
+        .get(`/hagen/runs/${comp.hagenRunId}`)
+        .set('Cookie', authCookie)
+        .expect(200)
+    ).body as {
+      run: { status: string; trigger: string };
+      proposals: Array<{ scheduleProposalId: string }>;
+    };
+    expect(runStatus.run.status).toBe('completed');
+    expect(runStatus.run.trigger).toBe('chapter_completed');
+    expect(runStatus.proposals[0].scheduleProposalId).toBe(comp.proposalId);
+    expect(fakeGemini.capturedRequests.length).toBe(geminiCallsBefore);
+  });
 });

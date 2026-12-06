@@ -14,11 +14,8 @@ import { AppConfigService } from '../config/app-config.service';
 import { DatabaseService } from '../database/database.service';
 import {
   ceRevisions,
-  dayCapacity,
   hagenProposals,
   hagenRuns,
-  milestoneDependencies,
-  milestoneSchedule,
   planVersions,
   type HagenRunRecord,
 } from '../database/schema';
@@ -365,71 +362,14 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       }
 
       const output = selected.schedulerOutput!;
-      await tx
-        .update(planVersions)
-        .set({ isCurrent: false })
-        .where(eq(planVersions.id, currentHead.id));
-
-      const [newVersion] = await tx
-        .insert(planVersions)
-        .values({
-          versionNumber: currentHead.versionNumber + 1,
-          kind: 'approved',
-          parentVersionId: currentHead.id,
-          isCurrent: true,
+      const newVersion =
+        await this.planningService.commitApprovedPlanVersionInTx(tx, {
+          currentHead,
+          snapshot,
+          output,
           approvalReason: input.approvalReason,
-        })
-        .returning();
-
-      const oldSchedById = new Map(
-        snapshot.schedules.map((s) => [s.milestoneId, s]),
-      );
-      const nextById = new Map(
-        output.milestones.map((m) => [m.milestoneId, m]),
-      );
-
-      await tx.insert(milestoneSchedule).values(
-        snapshot.milestones
-          .filter((m) => oldSchedById.has(m.id))
-          .map((m) => {
-            const oldS = oldSchedById.get(m.id)!;
-            const nextS = nextById.get(m.id)!;
-            return {
-              planVersionId: newVersion.id,
-              milestoneId: m.id,
-              startDate: nextS.startDate,
-              dueDate: nextS.dueDate,
-              originalEstimateDays: oldS.originalEstimateDays,
-              remainingEstimateDays: String(nextS.remainingEstimateDays),
-              remainingEstimateAppliesAt: oldS.remainingEstimateAppliesAt,
-              policy: oldS.policy,
-              allocatedDays: nextS.allocatedDays,
-            };
-          }),
-      );
-
-      if (snapshot.dependencies.length > 0) {
-        await tx.insert(milestoneDependencies).values(
-          snapshot.dependencies.map((d) => ({
-            planVersionId: newVersion.id,
-            predecessorId: d.predecessorId,
-            successorId: d.successorId,
-          })),
-        );
-      }
-
-      const freedSet = new Set(selected.datesFreed);
-      const consumedContingencySet = new Set(output.consumedContingencyDates);
-      await tx.insert(dayCapacity).values(
-        snapshot.capacities.map((c) => ({
-          planVersionId: newVersion.id,
-          date: c.date,
-          capacityUnits: freedSet.has(c.date) ? '0' : c.capacityUnits,
-          purpose: freedSet.has(c.date) ? 'unavailable' : c.purpose,
-          consumedAsContingency:
-            c.consumedAsContingency || consumedContingencySet.has(c.date),
-        })),
-      );
+          freedDates: selected.datesFreed,
+        });
 
       await tx
         .update(hagenProposals)
@@ -597,6 +537,8 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       const savedPrep = run.preparedRequest as {
         prepared?: boolean;
         targetDates?: string[];
+        needsClarification?: boolean;
+        clarificationQuestion?: string | null;
         alreadyFree?: boolean;
         basePlanVersionId?: string | null;
         factRevision?: string | null;
@@ -608,6 +550,8 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         targetDates: string[];
         basePlanVersionId: string | null;
         factRevision: string | null;
+        needsClarification: boolean;
+        clarificationQuestion: string | null;
         alreadyFree: boolean;
         options: HagenOptionSummary[];
         compactContext: Record<string, unknown>;
@@ -618,6 +562,8 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           targetDates: savedPrep.targetDates ?? [],
           basePlanVersionId: savedPrep.basePlanVersionId ?? null,
           factRevision: savedPrep.factRevision ?? null,
+          needsClarification: Boolean(savedPrep.needsClarification),
+          clarificationQuestion: savedPrep.clarificationQuestion ?? null,
           alreadyFree: Boolean(savedPrep.alreadyFree),
           options: savedPrep.options ?? [],
           compactContext: savedPrep.compactContext,
@@ -650,6 +596,25 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           evaluated,
         );
         if (!persisted) return;
+      }
+
+      if (evaluated.needsClarification) {
+        await this.publishWithFence(run.id, leaseToken, {
+          basePlanVersionId: evaluated.basePlanVersionId,
+          factRevision: evaluated.factRevision,
+          scheduleProposalId: null,
+          options: [],
+          explanation: {
+            needsClarification: true,
+            clarificationQuestion: evaluated.clarificationQuestion,
+            summary: evaluated.clarificationQuestion,
+          },
+          model: 'deterministic-policy',
+          tokenUsage: null,
+          repairAttempts: 0,
+          alreadyFree: false,
+        });
+        return;
       }
 
       const graph = buildHagenLangGraph({

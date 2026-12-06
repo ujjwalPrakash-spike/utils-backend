@@ -14,6 +14,7 @@ import {
   ceSessionItems,
   ceSessions,
   goals,
+  hagenRuns,
   milestones,
   scheduleProposals,
   type CeAssignmentRecord,
@@ -1110,6 +1111,22 @@ export class CeService {
         .where(eq(ceRevisions.id, revision.id))
         .returning();
 
+      const hagenClientReqId = `ce-complete-hagen:${chapter.id}:pass:${chapter.currentPass}`;
+      const insertedHagenRuns = await tx
+        .insert(hagenRuns)
+        .values({
+          trigger: 'chapter_completed',
+          originalRequest: `Chapter first-pass completed: ${chapter.code}`,
+          preparedRequest: { chapterId: chapter.id },
+          contextCutoff: input.actualDate,
+          inputVersion: currentVersion.versionNumber,
+          status: 'queued',
+          lastStep: 'accepted',
+          clientRequestId: hagenClientReqId,
+        })
+        .onConflictDoNothing({ target: hagenRuns.clientRequestId })
+        .returning({ id: hagenRuns.id });
+
       await this.planningRepo.appendChangeEvent(tx, {
         entityType: 'ce_chapter',
         entityId: chapter.id,
@@ -1118,6 +1135,7 @@ export class CeService {
           firstPassCompletedOn: input.actualDate,
           suggestedRevisionDate: suggestedDate,
           proposalId: proposal.id,
+          hagenRunId: insertedHagenRuns[0]?.id ?? null,
         },
         reason: input.note ?? null,
       });
@@ -1127,6 +1145,7 @@ export class CeService {
         chapter: await this.getChapterDetailInTx(chapter.id, tx),
         revision: updatedRevision,
         proposalId: proposal.id,
+        hagenRunId: insertedHagenRuns[0]?.id ?? null,
       };
     });
   }

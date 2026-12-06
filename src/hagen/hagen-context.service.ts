@@ -118,11 +118,16 @@ export class HagenContextService {
     ]);
 
     if (!snapshot) {
+      const needsClarification = targetDates.length === 0;
       return {
         targetDates,
         basePlanVersionId: null,
         factRevision: null,
-        alreadyFree: true,
+        needsClarification,
+        clarificationQuestion: needsClarification
+          ? 'Which date or weekday would you like to keep free?'
+          : null,
+        alreadyFree: !needsClarification,
         options: [] as HagenOptionSummary[],
         compactContext: {
           asOfDate: params.asOfDate,
@@ -155,8 +160,8 @@ export class HagenContextService {
       return targetDates.some((d) => (s.allocatedDays?.[d] ?? 0) > 0);
     });
 
-    const alreadyFree =
-      targetDates.length === 0 || affectedMilestones.length === 0;
+    const needsClarification = targetDates.length === 0;
+    const alreadyFree = !needsClarification && affectedMilestones.length === 0;
 
     const options: HagenOptionSummary[] = [];
     if (!alreadyFree) {
@@ -266,6 +271,10 @@ export class HagenContextService {
       targetDates,
       basePlanVersionId: currentVersion!.id,
       factRevision,
+      needsClarification,
+      clarificationQuestion: needsClarification
+        ? 'Which date or weekday would you like to keep free?'
+        : null,
       alreadyFree,
       options,
       compactContext,
