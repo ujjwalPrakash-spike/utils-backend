@@ -342,6 +342,16 @@ export const scheduleProposals = pgTable(
     previewPayload: jsonb('preview_payload')
       .$type<Record<string, unknown>>()
       .notNull(),
+    pendingAdditions: jsonb('pending_additions').$type<
+      Array<{
+        ceRevisionId: string;
+        milestoneId: string;
+        startDate: string;
+        dueDate: string;
+        estimateDays: number;
+        allocatedDays: Record<string, number>;
+      }>
+    >(),
     appliedPlanVersionId: uuid('applied_plan_version_id').references(
       () => planVersions.id,
     ),
@@ -372,3 +382,224 @@ export type DayCapacityRecord = typeof dayCapacity.$inferSelect;
 export type ProgressEntryRecord = typeof progressEntries.$inferSelect;
 export type ChangeEventRecord = typeof changeEvents.$inferSelect;
 export type ScheduleProposalRecord = typeof scheduleProposals.$inferSelect;
+
+/**
+ * Civil Engineering (CE) chapters across technical subjects, static GS, and current affairs.
+ */
+export const ceChapters = pgTable(
+  'ce_chapters',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    subject: text('subject').notNull(),
+    subjectCategory: text('subject_category').notNull().default('technical'),
+    chapterOrder: integer('chapter_order').notNull(),
+    code: text('code').notNull().unique(),
+    title: text('title').notNull(),
+    syllabusScope: text('syllabus_scope').notNull(),
+    sourceReference: text('source_reference').notNull(),
+    isVerifiedCurriculum: boolean('is_verified_curriculum')
+      .notNull()
+      .default(false),
+    milestoneId: uuid('milestone_id').references(() => milestones.id, {
+      onDelete: 'set null',
+    }),
+    currentPass: integer('current_pass').notNull().default(1),
+    firstPassCompletedOn: date('first_pass_completed_on', { mode: 'string' }),
+    manualConfidence: integer('manual_confidence'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('ce_chapters_subject_order_idx').on(
+      table.subject,
+      table.chapterOrder,
+    ),
+    check(
+      'ce_chapters_category_check',
+      sql`${table.subjectCategory} IN ('technical', 'static_gs', 'current_affairs')`,
+    ),
+    check(
+      'ce_chapters_confidence_check',
+      sql`${table.manualConfidence} IS NULL OR (${table.manualConfidence} >= 1 AND ${table.manualConfidence} <= 5)`,
+    ),
+  ],
+);
+
+/**
+ * Chapter assignments (lectures, workbook/DPP, PYQs, revision, notes) linked to pass & optional milestone.
+ */
+export const ceAssignments = pgTable(
+  'ce_assignments',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    chapterId: uuid('chapter_id')
+      .notNull()
+      .references(() => ceChapters.id, { onDelete: 'cascade' }),
+    milestoneId: uuid('milestone_id').references(() => milestones.id, {
+      onDelete: 'set null',
+    }),
+    passNumber: integer('pass_number').notNull().default(1),
+    kind: text('kind').notNull(),
+    resourceName: text('resource_name').notNull(),
+    itemRange: text('item_range'),
+    targetCount: integer('target_count').notNull(),
+    completedCount: integer('completed_count').notNull().default(0),
+    bookmark: text('bookmark'),
+    flaggedItems: jsonb('flagged_items')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      'ce_assignments_kind_check',
+      sql`${table.kind} IN ('lectures', 'workbook', 'pyq', 'revision', 'notes')`,
+    ),
+    check('ce_assignments_target_pos', sql`${table.targetCount} > 0`),
+    check('ce_assignments_completed_nonneg', sql`${table.completedCount} >= 0`),
+  ],
+);
+
+/**
+ * Study burst sessions (atomic container for multi-item CE logs).
+ */
+export const ceSessions = pgTable('ce_sessions', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  chapterId: uuid('chapter_id')
+    .notNull()
+    .references(() => ceChapters.id, { onDelete: 'cascade' }),
+  actualDate: date('actual_date', { mode: 'string' }).notNull(),
+  recordedAt: timestamp('recorded_at', { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  manualConfidence: integer('manual_confidence'),
+  note: text('note'),
+  clientRequestId: text('client_request_id').notNull().unique(),
+  inputHash: text('input_hash').notNull(),
+});
+
+/**
+ * Individual assignment updates within a CE study burst session.
+ */
+export const ceSessionItems = pgTable(
+  'ce_session_items',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    sessionId: uuid('session_id')
+      .notNull()
+      .references(() => ceSessions.id, { onDelete: 'cascade' }),
+    assignmentId: uuid('assignment_id')
+      .notNull()
+      .references(() => ceAssignments.id, { onDelete: 'cascade' }),
+    progressEntryId: uuid('progress_entry_id').references(
+      () => progressEntries.id,
+      { onDelete: 'set null' },
+    ),
+    inputMode: text('input_mode').notNull().default('delta'),
+    quantityDelta: integer('quantity_delta').notNull(),
+    bookmark: text('bookmark'),
+    flaggedItems: jsonb('flagged_items')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      'ce_session_items_mode_check',
+      sql`${table.inputMode} IN ('delta', 'cumulative')`,
+    ),
+  ],
+);
+
+/**
+ * Exam-specific mock/test evidence for CE readiness (SSC JE, GATE/PSU, ESE).
+ */
+export const assessmentResults = pgTable(
+  'assessment_results',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    goalId: uuid('goal_id').references(() => goals.id, {
+      onDelete: 'set null',
+    }),
+    exam: text('exam').notNull(),
+    paper: text('paper').notNull(),
+    actualDate: date('actual_date', { mode: 'string' }).notNull(),
+    timed: boolean('timed').notNull().default(true),
+    score: numeric('score', { precision: 6, scale: 2 }).notNull(),
+    maximum: numeric('maximum', { precision: 6, scale: 2 }).notNull(),
+    notes: text('notes'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      'assessment_results_exam_check',
+      sql`${table.exam} IN ('ssc_je', 'gate_psu', 'ese')`,
+    ),
+    check('assessment_results_max_pos', sql`${table.maximum} > 0`),
+    check(
+      'assessment_results_score_range',
+      sql`${table.score} >= 0 AND ${table.score} <= ${table.maximum}`,
+    ),
+  ],
+);
+
+/**
+ * Pending/approved/undermined revision suggestions linked to planning proposals.
+ */
+export const ceRevisions = pgTable(
+  'ce_revisions',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    chapterId: uuid('chapter_id')
+      .notNull()
+      .references(() => ceChapters.id, { onDelete: 'cascade' }),
+    revisionNumber: integer('revision_number').notNull().default(1),
+    suggestedDate: date('suggested_date', { mode: 'string' }).notNull(),
+    approvedDate: date('approved_date', { mode: 'string' }),
+    milestoneId: uuid('milestone_id').references(() => milestones.id, {
+      onDelete: 'set null',
+    }),
+    proposalId: uuid('proposal_id').references(() => scheduleProposals.id, {
+      onDelete: 'set null',
+    }),
+    status: text('status').notNull().default('pending'),
+    policyBasis: text('policy_basis').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      'ce_revisions_status_check',
+      sql`${table.status} IN ('pending', 'approved', 'undermined', 'dismissed')`,
+    ),
+    uniqueIndex('ce_revisions_one_pending_per_chapter_idx')
+      .on(table.chapterId)
+      .where(sql`${table.status} = 'pending'`),
+  ],
+);
+
+export type CeChapterRecord = typeof ceChapters.$inferSelect;
+export type CeAssignmentRecord = typeof ceAssignments.$inferSelect;
+export type CeSessionRecord = typeof ceSessions.$inferSelect;
+export type CeSessionItemRecord = typeof ceSessionItems.$inferSelect;
+export type AssessmentResultRecord = typeof assessmentResults.$inferSelect;
+export type CeRevisionRecord = typeof ceRevisions.$inferSelect;

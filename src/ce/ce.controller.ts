@@ -1,0 +1,89 @@
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Post,
+  Query,
+} from '@nestjs/common';
+import { z } from 'zod';
+import {
+  createAssignmentSchema,
+  createChapterSchema,
+  recordAssessmentSchema,
+  updateAssignmentSchema,
+} from './ce.schemas';
+import { CeService } from './ce.service';
+
+function parseOrThrow<T>(schema: z.ZodType<T>, data: unknown): T {
+  const result = schema.safeParse(data);
+  if (!result.success) {
+    const message = result.error.issues
+      .map((i) => `${i.path.join('.') || 'body'}: ${i.message}`)
+      .join('; ');
+    throw new BadRequestException(message);
+  }
+  return result.data;
+}
+
+@Controller('ce')
+export class CeController {
+  constructor(private readonly ceService: CeService) {}
+
+  @Post('chapters')
+  createChapter(@Body() body: unknown) {
+    return this.ceService.createChapter(
+      parseOrThrow(createChapterSchema, body),
+    );
+  }
+
+  @Get('chapters')
+  listChapters(@Query('subject') subject?: string) {
+    return this.ceService.listChapters(subject);
+  }
+
+  @Get('chapters/:id')
+  getChapterDetail(@Param('id', new ParseUUIDPipe()) chapterId: string) {
+    return this.ceService.getChapterDetail(chapterId);
+  }
+
+  @Post('chapters/:id/assignments')
+  addAssignment(
+    @Param('id', new ParseUUIDPipe()) chapterId: string,
+    @Body() body: unknown,
+  ) {
+    return this.ceService.addAssignment(
+      chapterId,
+      parseOrThrow(createAssignmentSchema, body),
+    );
+  }
+
+  @Patch('assignments/:id')
+  updateAssignment(
+    @Param('id', new ParseUUIDPipe()) assignmentId: string,
+    @Body() body: unknown,
+  ) {
+    return this.ceService.updateAssignment(
+      assignmentId,
+      parseOrThrow(updateAssignmentSchema, body),
+    );
+  }
+
+  @Post('assessments')
+  @HttpCode(HttpStatus.CREATED)
+  recordAssessment(@Body() body: unknown) {
+    return this.ceService.recordAssessment(
+      parseOrThrow(recordAssessmentSchema, body),
+    );
+  }
+
+  @Get('readiness')
+  getReadinessLevels() {
+    return this.ceService.getReadinessLevels();
+  }
+}

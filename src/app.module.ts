@@ -5,6 +5,7 @@ import { ThrottlerModule } from '@nestjs/throttler';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { AuthModule } from './auth/auth.module';
+import { CeModule } from './ce/ce.module';
 import { AuthGuard } from './auth/guards/auth.guard';
 import { CsrfMiddleware } from './auth/middleware/csrf.middleware';
 import { AppConfigService } from './config/app-config.service';
@@ -30,6 +31,7 @@ import { PlanningModule } from './planning/planning.module';
     DatabaseModule,
     AuthModule,
     PlanningModule,
+    CeModule,
   ],
   controllers: [AppController],
   providers: [

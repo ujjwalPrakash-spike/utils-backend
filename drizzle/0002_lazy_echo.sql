@@ -1,0 +1,1 @@
+ALTER TABLE "schedule_proposals" ADD COLUMN "pending_additions" jsonb;
