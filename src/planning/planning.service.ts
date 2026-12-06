@@ -1,0 +1,977 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+  UnprocessableEntityException,
+} from '@nestjs/common';
+import * as crypto from 'node:crypto';
+import { and, eq } from 'drizzle-orm';
+import {
+  dayCapacity,
+  type DayCapacityRecord,
+  goals,
+  milestoneDependencies,
+  milestones,
+  milestoneSchedule,
+  planVersions,
+  progressEntries,
+  scheduleProposals,
+} from '../database/schema';
+import { compareDates, fromHalfUnits, toHalfUnits } from './date-utils';
+import {
+  type ApproveProposalInput,
+  type CalendarQueryInput,
+  type CreateBasePlanInput,
+  type LogProgressInput,
+  type UpdateCapacityInput,
+} from './planning.schemas';
+import {
+  PlanningRepository,
+  type PlanSnapshotData,
+} from './planning.repository';
+import {
+  computeSchedule,
+  type DayPurpose,
+  type MilestonePolicy,
+  type MilestoneStatus,
+  type SchedulerInput,
+  type SchedulerOutput,
+} from './scheduler';
+
+@Injectable()
+export class PlanningService {
+  constructor(private readonly repo: PlanningRepository) {}
+
+  async createBasePlan(input: CreateBasePlanInput) {
+    return this.repo.db.transaction(async (tx) => {
+      const existingBase = await this.repo.findBasePlanVersion(tx);
+      if (existingBase) {
+        throw new ConflictException(
+          'Base Plan already exists and is immutable.',
+        );
+      }
+
+      // Validate goalIndex & unique milestone codes before DB writes
+      const codeSet = new Set<string>();
+      for (const m of input.milestones) {
+        if (codeSet.has(m.code)) {
+          throw new BadRequestException(
+            `Duplicate milestone code "${m.code}".`,
+          );
+        }
+        codeSet.add(m.code);
+        if (m.goalIndex < 0 || m.goalIndex >= input.goals.length) {
+          throw new BadRequestException(
+            `Milestone "${m.code}" references invalid goalIndex ${m.goalIndex}.`,
+          );
+        }
+      }
+
+      const [version] = await tx
+        .insert(planVersions)
+        .values({
+          versionNumber: 1,
+          kind: 'base',
+          parentVersionId: null,
+          isCurrent: true,
+          approvalReason: input.approvalReason,
+        })
+        .returning();
+
+      const insertedGoals = await tx
+        .insert(goals)
+        .values(
+          input.goals.map((g) => ({
+            workspace: g.workspace,
+            title: g.title,
+            outcome: g.outcome,
+            targetDate: g.targetDate,
+            isProtected: g.isProtected,
+            successCriteria: g.successCriteria ?? null,
+          })),
+        )
+        .returning();
+
+      const insertedMilestones = await tx
+        .insert(milestones)
+        .values(
+          input.milestones.map((m) => ({
+            goalId: insertedGoals[m.goalIndex].id,
+            code: m.code,
+            title: m.title,
+            kind: m.kind,
+            completionRule: m.completionRule,
+            status: 'pending',
+          })),
+        )
+        .returning();
+
+      const milestoneByCode = new Map(
+        insertedMilestones.map((m) => [m.code, m]),
+      );
+
+      for (const dep of input.dependencies) {
+        if (
+          !milestoneByCode.has(dep.predecessorCode) ||
+          !milestoneByCode.has(dep.successorCode)
+        ) {
+          throw new BadRequestException(
+            `Dependency references unknown milestone (${dep.predecessorCode} -> ${dep.successorCode}).`,
+          );
+        }
+        if (dep.predecessorCode === dep.successorCode) {
+          throw new UnprocessableEntityException({
+            message: `Self-dependency is not allowed (${dep.predecessorCode}).`,
+            conflicts: [
+              {
+                type: 'dependency_cycle',
+                message: `Milestone ${dep.predecessorCode} cannot depend on itself.`,
+              },
+            ],
+          });
+        }
+      }
+
+      // Run deterministic baseline scheduler to validate feasibility, cycles, and capacity
+      const schedulerInput: SchedulerInput = {
+        mode: 'baseline',
+        goals: insertedGoals.map((g) => ({
+          id: g.id,
+          title: g.title,
+          targetDate: g.targetDate,
+          isProtected: g.isProtected,
+        })),
+        milestones: input.milestones.map((m) => {
+          const row = milestoneByCode.get(m.code)!;
+          return {
+            id: row.id,
+            code: m.code,
+            title: m.title,
+            goalId: row.goalId,
+            kind: m.kind,
+            status: 'pending',
+            completedOn: null,
+            startDate: m.startDate,
+            dueDate: m.dueDate,
+            originalEstimateDays: m.estimateDays,
+            remainingEstimateDays: m.estimateDays,
+            policy: m.policy,
+            allocatedDays: {},
+          };
+        }),
+        dependencies: input.dependencies.map((d) => ({
+          predecessorId: milestoneByCode.get(d.predecessorCode)!.id,
+          successorId: milestoneByCode.get(d.successorCode)!.id,
+        })),
+        capacities: input.capacities.map((c) => ({
+          date: c.date,
+          capacityUnits: c.capacityUnits,
+          purpose: c.purpose,
+        })),
+      };
+
+      const scheduleOutput = computeSchedule(schedulerInput);
+      if (!scheduleOutput.ok) {
+        throw new UnprocessableEntityException({
+          message:
+            scheduleOutput.conflicts[0]?.message ??
+            'Proposed Base Plan is infeasible.',
+          conflicts: scheduleOutput.conflicts,
+        });
+      }
+
+      const scheduledById = new Map(
+        scheduleOutput.milestones.map((s) => [s.milestoneId, s]),
+      );
+
+      await tx.insert(milestoneSchedule).values(
+        input.milestones.map((m) => {
+          const row = milestoneByCode.get(m.code)!;
+          const scheduled = scheduledById.get(row.id)!;
+          return {
+            planVersionId: version.id,
+            milestoneId: row.id,
+            startDate: scheduled.startDate,
+            dueDate: scheduled.dueDate,
+            originalEstimateDays: String(m.estimateDays),
+            remainingEstimateDays: String(m.estimateDays),
+            policy: m.policy,
+            allocatedDays: scheduled.allocatedDays,
+          };
+        }),
+      );
+
+      if (input.dependencies.length > 0) {
+        await tx.insert(milestoneDependencies).values(
+          input.dependencies.map((d) => ({
+            planVersionId: version.id,
+            predecessorId: milestoneByCode.get(d.predecessorCode)!.id,
+            successorId: milestoneByCode.get(d.successorCode)!.id,
+          })),
+        );
+      }
+
+      await tx.insert(dayCapacity).values(
+        input.capacities.map((c) => ({
+          planVersionId: version.id,
+          date: c.date,
+          capacityUnits: String(c.capacityUnits),
+          purpose: c.purpose,
+          consumedAsContingency: false,
+        })),
+      );
+
+      await this.repo.appendChangeEvent(tx, {
+        entityType: 'plan_version',
+        entityId: version.id,
+        action: 'base_plan_created',
+        afterPayload: {
+          versionNumber: version.versionNumber,
+          milestoneCount: insertedMilestones.length,
+        },
+        reason: input.approvalReason,
+      });
+
+      const snapshot = await this.repo.loadPlanSnapshot(version, tx);
+      return this.formatSnapshot(snapshot);
+    });
+  }
+
+  async getBasePlan() {
+    const version = await this.repo.findBasePlanVersion();
+    if (!version) {
+      throw new NotFoundException('Base Plan has not been created yet.');
+    }
+    const snapshot = await this.repo.loadPlanSnapshot(version);
+    return this.formatSnapshot(snapshot);
+  }
+
+  async getCurrentPlan() {
+    const version = await this.repo.findCurrentPlanVersion();
+    if (!version) {
+      throw new NotFoundException('No active Current Plan found.');
+    }
+    const snapshot = await this.repo.loadPlanSnapshot(version);
+    return this.formatSnapshot(snapshot);
+  }
+
+  async compareCurrentWithBase() {
+    const [baseVersion, currentVersion] = await Promise.all([
+      this.repo.findBasePlanVersion(),
+      this.repo.findCurrentPlanVersion(),
+    ]);
+    if (!baseVersion || !currentVersion) {
+      throw new NotFoundException('Base Plan and Current Plan are required.');
+    }
+
+    const [baseSnap, currentSnap] = await Promise.all([
+      this.repo.loadPlanSnapshot(baseVersion),
+      this.repo.loadPlanSnapshot(currentVersion),
+    ]);
+
+    const baseSchedById = new Map(
+      baseSnap.schedules.map((s) => [s.milestoneId, s]),
+    );
+    const currentSchedById = new Map(
+      currentSnap.schedules.map((s) => [s.milestoneId, s]),
+    );
+
+    const milestoneComparisons = currentSnap.milestones.map((m) => {
+      const baseSched = baseSchedById.get(m.id);
+      const currSched = currentSchedById.get(m.id);
+      return {
+        milestoneId: m.id,
+        code: m.code,
+        title: m.title,
+        status: m.status,
+        completedOn: m.completedOn,
+        base: baseSched
+          ? {
+              startDate: baseSched.startDate,
+              dueDate: baseSched.dueDate,
+              estimateDays: Number(baseSched.originalEstimateDays),
+            }
+          : null,
+        current: currSched
+          ? {
+              startDate: currSched.startDate,
+              dueDate: currSched.dueDate,
+              remainingEstimateDays: Number(currSched.remainingEstimateDays),
+            }
+          : null,
+        moved:
+          Boolean(baseSched && currSched) &&
+          (baseSched!.startDate !== currSched!.startDate ||
+            baseSched!.dueDate !== currSched!.dueDate),
+      };
+    });
+
+    const consumedContingencyDates = currentSnap.capacities
+      .filter((c) => c.consumedAsContingency)
+      .map((c) => c.date);
+
+    return {
+      baseVersionNumber: baseVersion.versionNumber,
+      currentVersionNumber: currentVersion.versionNumber,
+      consumedContingencyDates,
+      milestones: milestoneComparisons,
+    };
+  }
+
+  async logProgress(input: LogProgressInput) {
+    const inputHash = this.hashObject({
+      milestoneCode: input.milestoneCode,
+      kind: input.kind,
+      actualDate: input.actualDate,
+      unitsDelta: input.unitsDelta,
+      remainingEstimateOverride: input.remainingEstimateOverride ?? null,
+      completed: input.completed,
+      note: input.note ?? null,
+    });
+
+    return this.repo.db.transaction(async (tx) => {
+      const existingEntry = await this.repo.findProgressByClientRequestId(
+        input.clientRequestId,
+        tx,
+      );
+      if (existingEntry) {
+        if (existingEntry.inputHash !== inputHash) {
+          throw new ConflictException(
+            'clientRequestId was already used with different progress input.',
+          );
+        }
+        const [milestoneRow] = await tx
+          .select()
+          .from(milestones)
+          .where(eq(milestones.id, existingEntry.milestoneId))
+          .limit(1);
+        return {
+          idempotent: true,
+          entry: existingEntry,
+          milestone: milestoneRow,
+        };
+      }
+
+      const currentVersion = await this.repo.findCurrentPlanVersion(tx);
+      if (!currentVersion) {
+        throw new NotFoundException('No active Current Plan found.');
+      }
+
+      const milestoneRows = await tx
+        .select()
+        .from(milestones)
+        .where(eq(milestones.code, input.milestoneCode))
+        .for('update');
+      const milestone = milestoneRows[0];
+      if (!milestone) {
+        throw new NotFoundException(
+          `Milestone "${input.milestoneCode}" not found.`,
+        );
+      }
+
+      const [scheduleRow] = await tx
+        .select()
+        .from(milestoneSchedule)
+        .where(
+          and(
+            eq(milestoneSchedule.planVersionId, currentVersion.id),
+            eq(milestoneSchedule.milestoneId, milestone.id),
+          ),
+        )
+        .for('update');
+
+      if (!scheduleRow) {
+        throw new NotFoundException(
+          `Schedule for milestone "${input.milestoneCode}" not found on current plan.`,
+        );
+      }
+
+      const now = new Date();
+      const prevCompletedUnits = Number(milestone.completedUnits);
+      const nextCompletedUnits = fromHalfUnits(
+        toHalfUnits(prevCompletedUnits) + toHalfUnits(input.unitsDelta),
+      );
+      const prevRemaining = Number(scheduleRow.remainingEstimateDays);
+
+      let nextRemaining = prevRemaining;
+      let nextStatus: MilestoneStatus = milestone.status as MilestoneStatus;
+      let nextCompletedOn = milestone.completedOn;
+
+      if (input.completed) {
+        nextStatus = 'completed';
+        nextCompletedOn = input.actualDate;
+        nextRemaining = 0;
+      } else {
+        nextStatus = nextCompletedUnits > 0 ? 'in_progress' : 'pending';
+        if (input.remainingEstimateOverride !== undefined) {
+          nextRemaining = input.remainingEstimateOverride;
+        } else if (input.unitsDelta > 0) {
+          nextRemaining = Math.max(
+            0,
+            fromHalfUnits(
+              toHalfUnits(prevRemaining) - toHalfUnits(input.unitsDelta),
+            ),
+          );
+        }
+      }
+
+      const [entry] = await tx
+        .insert(progressEntries)
+        .values({
+          milestoneId: milestone.id,
+          kind: input.kind,
+          actualDate: input.actualDate,
+          unitsDelta: String(input.unitsDelta),
+          remainingEstimateOverride:
+            input.remainingEstimateOverride !== undefined
+              ? String(input.remainingEstimateOverride)
+              : null,
+          completed: input.completed,
+          note: input.note ?? null,
+          clientRequestId: input.clientRequestId,
+          inputHash,
+        })
+        .returning();
+
+      const [updatedMilestone] = await tx
+        .update(milestones)
+        .set({
+          status: nextStatus,
+          completedOn: nextCompletedOn,
+          completedUnits: String(nextCompletedUnits),
+          updatedAt: now,
+        })
+        .where(eq(milestones.id, milestone.id))
+        .returning();
+
+      await tx
+        .update(milestoneSchedule)
+        .set({
+          remainingEstimateDays: String(nextRemaining),
+          remainingEstimateAppliesAt: now,
+        })
+        .where(eq(milestoneSchedule.id, scheduleRow.id));
+
+      await this.repo.appendChangeEvent(tx, {
+        entityType: 'milestone',
+        entityId: milestone.id,
+        action:
+          input.kind === 'correction'
+            ? 'progress_corrected'
+            : 'progress_logged',
+        beforePayload: {
+          status: milestone.status,
+          completedOn: milestone.completedOn,
+          completedUnits: prevCompletedUnits,
+          remainingEstimateDays: prevRemaining,
+        },
+        afterPayload: {
+          status: nextStatus,
+          completedOn: nextCompletedOn,
+          completedUnits: nextCompletedUnits,
+          remainingEstimateDays: nextRemaining,
+        },
+        reason: input.note ?? null,
+      });
+
+      return {
+        idempotent: false,
+        entry,
+        milestone: updatedMilestone,
+        remainingEstimateDays: nextRemaining,
+      };
+    });
+  }
+
+  async updateCurrentCapacity(input: UpdateCapacityInput) {
+    return this.repo.db.transaction(async (tx) => {
+      const currentVersion = await this.repo.findCurrentPlanVersion(tx);
+      if (!currentVersion) {
+        throw new NotFoundException('No active Current Plan found.');
+      }
+
+      const [existing] = await tx
+        .select()
+        .from(dayCapacity)
+        .where(
+          and(
+            eq(dayCapacity.planVersionId, currentVersion.id),
+            eq(dayCapacity.date, input.date),
+          ),
+        )
+        .for('update');
+
+      const now = new Date();
+      let updatedRow: DayCapacityRecord;
+      if (existing) {
+        [updatedRow] = await tx
+          .update(dayCapacity)
+          .set({
+            capacityUnits: String(input.capacityUnits),
+            purpose: input.purpose,
+            updatedAt: now,
+          })
+          .where(eq(dayCapacity.id, existing.id))
+          .returning();
+      } else {
+        [updatedRow] = await tx
+          .insert(dayCapacity)
+          .values({
+            planVersionId: currentVersion.id,
+            date: input.date,
+            capacityUnits: String(input.capacityUnits),
+            purpose: input.purpose,
+            consumedAsContingency: false,
+          })
+          .returning();
+      }
+
+      await this.repo.appendChangeEvent(tx, {
+        entityType: 'day_capacity',
+        entityId: updatedRow.id,
+        action: 'capacity_updated',
+        beforePayload: existing
+          ? {
+              date: existing.date,
+              capacityUnits: Number(existing.capacityUnits),
+              purpose: existing.purpose,
+            }
+          : null,
+        afterPayload: {
+          date: updatedRow.date,
+          capacityUnits: Number(updatedRow.capacityUnits),
+          purpose: updatedRow.purpose,
+        },
+        reason: input.reason ?? null,
+      });
+
+      return {
+        date: updatedRow.date,
+        capacityUnits: Number(updatedRow.capacityUnits),
+        purpose: updatedRow.purpose,
+      };
+    });
+  }
+
+  async previewCascade() {
+    const currentVersion = await this.repo.findCurrentPlanVersion();
+    if (!currentVersion) {
+      throw new NotFoundException('No active Current Plan found.');
+    }
+
+    const snapshot = await this.repo.loadPlanSnapshot(currentVersion);
+    const factRevision = this.computeFactRevision(snapshot);
+    const schedulerOutput = computeSchedule(this.toSchedulerInput(snapshot));
+
+    const [proposal] = await this.repo.db
+      .insert(scheduleProposals)
+      .values({
+        basePlanVersionId: currentVersion.id,
+        factRevision,
+        status: 'pending',
+        previewPayload: schedulerOutput as unknown as Record<string, unknown>,
+      })
+      .returning();
+
+    return {
+      proposalId: proposal.id,
+      basePlanVersionId: currentVersion.id,
+      factRevision,
+      preview: schedulerOutput,
+    };
+  }
+
+  async approveProposal(proposalId: string, input: ApproveProposalInput) {
+    const approvalInputHash = this.hashObject({
+      proposalId,
+      approvalReason: input.approvalReason,
+    });
+
+    return this.repo.db.transaction(async (tx) => {
+      // 1. Check idempotency key first
+      const existingByKey = await this.repo.findProposalByIdempotencyKey(
+        input.idempotencyKey,
+        tx,
+      );
+      if (existingByKey) {
+        if (existingByKey.approvalInputHash !== approvalInputHash) {
+          throw new ConflictException(
+            'Approval idempotencyKey was already used with different input.',
+          );
+        }
+        const [appliedVersion] = await tx
+          .select()
+          .from(planVersions)
+          .where(eq(planVersions.id, existingByKey.appliedPlanVersionId!))
+          .limit(1);
+        const snapshot = await this.repo.loadPlanSnapshot(appliedVersion, tx);
+        return {
+          idempotent: true,
+          proposalId: existingByKey.id,
+          plan: this.formatSnapshot(snapshot),
+        };
+      }
+
+      // 2. Lock current head and proposal row
+      const currentHeadRows = await tx
+        .select()
+        .from(planVersions)
+        .where(eq(planVersions.isCurrent, true))
+        .for('update');
+      const currentHead = currentHeadRows[0];
+      if (!currentHead) {
+        throw new NotFoundException('No active Current Plan found.');
+      }
+
+      const proposalRows = await tx
+        .select()
+        .from(scheduleProposals)
+        .where(eq(scheduleProposals.id, proposalId))
+        .for('update');
+      const proposal = proposalRows[0];
+      if (!proposal) {
+        throw new NotFoundException(`Proposal "${proposalId}" not found.`);
+      }
+
+      if (proposal.status === 'applied') {
+        throw new ConflictException(
+          'Proposal has already been applied with a different idempotency key.',
+        );
+      }
+
+      // 3. Recheck head & factRevision inside the write transaction
+      const snapshot = await this.repo.loadPlanSnapshot(currentHead, tx);
+      const currentFactRevision = this.computeFactRevision(snapshot);
+
+      if (
+        proposal.basePlanVersionId !== currentHead.id ||
+        proposal.factRevision !== currentFactRevision
+      ) {
+        await tx
+          .update(scheduleProposals)
+          .set({ status: 'stale' })
+          .where(eq(scheduleProposals.id, proposal.id));
+        throw new ConflictException(
+          'Proposal is stale because the plan, progress, or capacity changed. Preview again.',
+        );
+      }
+
+      // 4. Re-run the exact same pure scheduler inside the write transaction
+      const output: SchedulerOutput = computeSchedule(
+        this.toSchedulerInput(snapshot),
+      );
+      if (!output.ok) {
+        throw new UnprocessableEntityException({
+          message:
+            output.conflicts[0]?.message ?? 'Schedule cannot be approved.',
+          conflicts: output.conflicts,
+        });
+      }
+
+      // 5. Flip current head and insert new approved snapshot
+      await tx
+        .update(planVersions)
+        .set({ isCurrent: false })
+        .where(eq(planVersions.id, currentHead.id));
+
+      const [newVersion] = await tx
+        .insert(planVersions)
+        .values({
+          versionNumber: currentHead.versionNumber + 1,
+          kind: 'approved',
+          parentVersionId: currentHead.id,
+          isCurrent: true,
+          approvalReason: input.approvalReason,
+        })
+        .returning();
+
+      const oldSchedByMilestoneId = new Map(
+        snapshot.schedules.map((s) => [s.milestoneId, s]),
+      );
+      const scheduledByMilestoneId = new Map(
+        output.milestones.map((s) => [s.milestoneId, s]),
+      );
+
+      await tx.insert(milestoneSchedule).values(
+        snapshot.milestones.map((m) => {
+          const oldSched = oldSchedByMilestoneId.get(m.id)!;
+          const nextSched = scheduledByMilestoneId.get(m.id)!;
+          return {
+            planVersionId: newVersion.id,
+            milestoneId: m.id,
+            startDate: nextSched.startDate,
+            dueDate: nextSched.dueDate,
+            originalEstimateDays: oldSched.originalEstimateDays,
+            remainingEstimateDays: String(nextSched.remainingEstimateDays),
+            remainingEstimateAppliesAt: oldSched.remainingEstimateAppliesAt,
+            policy: oldSched.policy,
+            allocatedDays: nextSched.allocatedDays,
+          };
+        }),
+      );
+
+      if (snapshot.dependencies.length > 0) {
+        await tx.insert(milestoneDependencies).values(
+          snapshot.dependencies.map((d) => ({
+            planVersionId: newVersion.id,
+            predecessorId: d.predecessorId,
+            successorId: d.successorId,
+          })),
+        );
+      }
+
+      const consumedContingencySet = new Set(output.consumedContingencyDates);
+      await tx.insert(dayCapacity).values(
+        snapshot.capacities.map((c) => ({
+          planVersionId: newVersion.id,
+          date: c.date,
+          capacityUnits: c.capacityUnits,
+          purpose: c.purpose,
+          consumedAsContingency:
+            c.consumedAsContingency || consumedContingencySet.has(c.date),
+        })),
+      );
+
+      const now = new Date();
+      await tx
+        .update(scheduleProposals)
+        .set({
+          status: 'applied',
+          appliedPlanVersionId: newVersion.id,
+          approvalIdempotencyKey: input.idempotencyKey,
+          approvalInputHash,
+          appliedAt: now,
+        })
+        .where(eq(scheduleProposals.id, proposal.id));
+
+      await this.repo.appendChangeEvent(tx, {
+        entityType: 'plan_version',
+        entityId: newVersion.id,
+        action: 'schedule_approved',
+        proposalId: proposal.id,
+        beforePayload: { versionNumber: currentHead.versionNumber },
+        afterPayload: {
+          versionNumber: newVersion.versionNumber,
+          bufferDaysConsumed: output.bufferDaysConsumed,
+          consumedContingencyDates: output.consumedContingencyDates,
+        },
+        reason: input.approvalReason,
+      });
+
+      const nextSnapshot = await this.repo.loadPlanSnapshot(newVersion, tx);
+      return {
+        idempotent: false,
+        proposalId: proposal.id,
+        plan: this.formatSnapshot(nextSnapshot),
+      };
+    });
+  }
+
+  async getCalendar(query: CalendarQueryInput) {
+    if (compareDates(query.from, query.to) > 0) {
+      throw new BadRequestException('"from" date must be <= "to" date.');
+    }
+
+    const currentVersion = await this.repo.findCurrentPlanVersion();
+    if (!currentVersion) {
+      throw new NotFoundException('No active Current Plan found.');
+    }
+
+    const {
+      capacities,
+      schedules,
+      milestones: milestoneRows,
+    } = await this.repo.loadCalendarRange(
+      currentVersion.id,
+      query.from,
+      query.to,
+    );
+
+    const milestoneById = new Map(milestoneRows.map((m) => [m.id, m]));
+
+    const days = capacities.map((cap) => {
+      const items: Array<{
+        milestoneId: string;
+        code: string;
+        title: string;
+        status: string;
+        allocatedUnits: number;
+      }> = [];
+
+      let usedHalf = 0;
+      for (const sched of schedules) {
+        const allocated = sched.allocatedDays?.[cap.date];
+        if (allocated && allocated > 0) {
+          const m = milestoneById.get(sched.milestoneId);
+          if (m) {
+            items.push({
+              milestoneId: m.id,
+              code: m.code,
+              title: m.title,
+              status: m.status,
+              allocatedUnits: allocated,
+            });
+            usedHalf += toHalfUnits(allocated);
+          }
+        }
+      }
+
+      const totalHalf = toHalfUnits(Number(cap.capacityUnits));
+      return {
+        date: cap.date,
+        purpose: cap.purpose,
+        consumedAsContingency: cap.consumedAsContingency,
+        capacityUnits: Number(cap.capacityUnits),
+        usedUnits: fromHalfUnits(usedHalf),
+        remainingUnits:
+          cap.purpose === 'unavailable'
+            ? 0
+            : Math.max(0, fromHalfUnits(totalHalf - usedHalf)),
+        items,
+      };
+    });
+
+    return {
+      planVersionId: currentVersion.id,
+      versionNumber: currentVersion.versionNumber,
+      from: query.from,
+      to: query.to,
+      days,
+    };
+  }
+
+  private toSchedulerInput(snapshot: PlanSnapshotData): SchedulerInput {
+    const milestoneById = new Map(snapshot.milestones.map((m) => [m.id, m]));
+    const schedByMilestoneId = new Map(
+      snapshot.schedules.map((s) => [s.milestoneId, s]),
+    );
+
+    return {
+      mode: 'forecast',
+      goals: snapshot.goals.map((g) => ({
+        id: g.id,
+        title: g.title,
+        targetDate: g.targetDate,
+        isProtected: g.isProtected,
+      })),
+      milestones: snapshot.milestones.map((m) => {
+        const s = schedByMilestoneId.get(m.id)!;
+        return {
+          id: m.id,
+          code: m.code,
+          title: m.title,
+          goalId: m.goalId,
+          kind: m.kind,
+          status: m.status as MilestoneStatus,
+          completedOn: m.completedOn,
+          startDate: s.startDate,
+          dueDate: s.dueDate,
+          originalEstimateDays: Number(s.originalEstimateDays),
+          remainingEstimateDays: Number(s.remainingEstimateDays),
+          policy: s.policy as MilestonePolicy,
+          allocatedDays: s.allocatedDays ?? {},
+        };
+      }),
+      dependencies: snapshot.dependencies.map((d) => ({
+        predecessorId: milestoneById.get(d.predecessorId)!.id,
+        successorId: milestoneById.get(d.successorId)!.id,
+      })),
+      capacities: snapshot.capacities.map((c) => ({
+        date: c.date,
+        capacityUnits: Number(c.capacityUnits),
+        purpose: c.purpose as DayPurpose,
+      })),
+    };
+  }
+
+  private computeFactRevision(snapshot: PlanSnapshotData): string {
+    const canonical = {
+      versionId: snapshot.version.id,
+      milestones: [...snapshot.milestones]
+        .sort((a, b) => a.code.localeCompare(b.code))
+        .map((m) => ({
+          id: m.id,
+          status: m.status,
+          completedOn: m.completedOn,
+          completedUnits: Number(m.completedUnits),
+        })),
+      schedules: [...snapshot.schedules]
+        .sort((a, b) => a.milestoneId.localeCompare(b.milestoneId))
+        .map((s) => ({
+          milestoneId: s.milestoneId,
+          startDate: s.startDate,
+          dueDate: s.dueDate,
+          remainingEstimateDays: Number(s.remainingEstimateDays),
+          policy: s.policy,
+        })),
+      capacities: [...snapshot.capacities]
+        .sort((a, b) => compareDates(a.date, b.date))
+        .map((c) => ({
+          date: c.date,
+          capacityUnits: Number(c.capacityUnits),
+          purpose: c.purpose,
+        })),
+    };
+    return this.hashObject(canonical);
+  }
+
+  private hashObject(value: unknown): string {
+    return crypto
+      .createHash('sha256')
+      .update(JSON.stringify(value))
+      .digest('hex');
+  }
+
+  private formatSnapshot(snapshot: PlanSnapshotData) {
+    const schedByMilestoneId = new Map(
+      snapshot.schedules.map((s) => [s.milestoneId, s]),
+    );
+    const milestoneCodeById = new Map(
+      snapshot.milestones.map((m) => [m.id, m.code]),
+    );
+
+    return {
+      version: {
+        id: snapshot.version.id,
+        versionNumber: snapshot.version.versionNumber,
+        kind: snapshot.version.kind,
+        parentVersionId: snapshot.version.parentVersionId,
+        isCurrent: snapshot.version.isCurrent,
+        approvalReason: snapshot.version.approvalReason,
+        approvedAt: snapshot.version.approvedAt,
+      },
+      goals: snapshot.goals,
+      milestones: snapshot.milestones.map((m) => {
+        const s = schedByMilestoneId.get(m.id);
+        return {
+          id: m.id,
+          code: m.code,
+          title: m.title,
+          goalId: m.goalId,
+          kind: m.kind,
+          status: m.status,
+          completedOn: m.completedOn,
+          completedUnits: Number(m.completedUnits),
+          startDate: s?.startDate ?? null,
+          dueDate: s?.dueDate ?? null,
+          originalEstimateDays: s ? Number(s.originalEstimateDays) : null,
+          remainingEstimateDays: s ? Number(s.remainingEstimateDays) : null,
+          policy: s?.policy ?? null,
+          allocatedDays: s?.allocatedDays ?? {},
+        };
+      }),
+      dependencies: snapshot.dependencies.map((d) => ({
+        predecessorCode:
+          milestoneCodeById.get(d.predecessorId) ?? d.predecessorId,
+        successorCode: milestoneCodeById.get(d.successorId) ?? d.successorId,
+      })),
+      capacities: snapshot.capacities.map((c) => ({
+        date: c.date,
+        capacityUnits: Number(c.capacityUnits),
+        purpose: c.purpose,
+        consumedAsContingency: c.consumedAsContingency,
+      })),
+    };
+  }
+}

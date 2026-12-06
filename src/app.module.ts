@@ -10,6 +10,7 @@ import { CsrfMiddleware } from './auth/middleware/csrf.middleware';
 import { AppConfigService } from './config/app-config.service';
 import { validateEnv } from './config/env.schema';
 import { DatabaseModule } from './database/database.module';
+import { PlanningModule } from './planning/planning.module';
 
 @Module({
   imports: [
@@ -28,6 +29,7 @@ import { DatabaseModule } from './database/database.module';
     }),
     DatabaseModule,
     AuthModule,
+    PlanningModule,
   ],
   controllers: [AppController],
   providers: [
