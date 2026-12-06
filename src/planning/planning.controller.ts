@@ -15,6 +15,7 @@ import { z } from 'zod';
 import {
   approveProposalSchema,
   calendarQuerySchema,
+  correctProgressSchema,
   createBasePlanSchema,
   logProgressSchema,
   updateCapacitySchema,
@@ -62,6 +63,16 @@ export class PlanningController {
   logProgress(@Body() body: unknown) {
     const input = parseOrThrow(logProgressSchema, body);
     return this.planningService.logProgress(input);
+  }
+
+  @Post('progress/:id/correct')
+  @HttpCode(HttpStatus.OK)
+  correctProgress(
+    @Param('id', new ParseUUIDPipe()) progressEntryId: string,
+    @Body() body: unknown,
+  ) {
+    const input = parseOrThrow(correctProgressSchema, body);
+    return this.planningService.correctProgress(progressEntryId, input);
   }
 
   @Patch('plans/current/capacity')

@@ -7,7 +7,9 @@ import {
 } from '@nestjs/common';
 import * as crypto from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
+import type { DrizzleDatabase } from '../database/database.service';
 import {
+  changeEvents,
   dayCapacity,
   type DayCapacityRecord,
   goals,
@@ -18,10 +20,16 @@ import {
   progressEntries,
   scheduleProposals,
 } from '../database/schema';
-import { compareDates, fromHalfUnits, toHalfUnits } from './date-utils';
+import {
+  compareDates,
+  diffDays,
+  fromHalfUnits,
+  toHalfUnits,
+} from './date-utils';
 import {
   type ApproveProposalInput,
   type CalendarQueryInput,
+  type CorrectProgressInput,
   type CreateBasePlanInput,
   type LogProgressInput,
   type UpdateCapacityInput,
@@ -265,10 +273,22 @@ export class PlanningService {
       throw new NotFoundException('Base Plan and Current Plan are required.');
     }
 
-    const [baseSnap, currentSnap] = await Promise.all([
+    const [baseSnap, currentSnap, postponementEvents] = await Promise.all([
       this.repo.loadPlanSnapshot(baseVersion),
       this.repo.loadPlanSnapshot(currentVersion),
+      this.repo.db
+        .select({ entityId: changeEvents.entityId })
+        .from(changeEvents)
+        .where(eq(changeEvents.action, 'postponement')),
     ]);
+
+    const postponementCountByMilestone = new Map<string, number>();
+    for (const ev of postponementEvents) {
+      postponementCountByMilestone.set(
+        ev.entityId,
+        (postponementCountByMilestone.get(ev.entityId) ?? 0) + 1,
+      );
+    }
 
     const baseSchedById = new Map(
       baseSnap.schedules.map((s) => [s.milestoneId, s]),
@@ -280,12 +300,29 @@ export class PlanningService {
     const milestoneComparisons = currentSnap.milestones.map((m) => {
       const baseSched = baseSchedById.get(m.id);
       const currSched = currentSchedById.get(m.id);
+      const agreedDeadline = baseSched?.dueDate ?? null;
+      const completedLate = Boolean(
+        agreedDeadline &&
+        m.completedOn &&
+        compareDates(m.completedOn, agreedDeadline) > 0,
+      );
+      const daysLate =
+        completedLate && agreedDeadline && m.completedOn
+          ? diffDays(agreedDeadline, m.completedOn)
+          : 0;
+      const postponementCount = postponementCountByMilestone.get(m.id) ?? 0;
+
       return {
         milestoneId: m.id,
         code: m.code,
         title: m.title,
         status: m.status,
+        agreedDeadline,
         completedOn: m.completedOn,
+        completedLate,
+        daysLate,
+        postponementCount,
+        wasPostponed: postponementCount > 0,
         base: baseSched
           ? {
               startDate: baseSched.startDate,
@@ -320,6 +357,18 @@ export class PlanningService {
   }
 
   async logProgress(input: LogProgressInput) {
+    return this.repo.db.transaction(async (tx) =>
+      this.applyMilestoneProgressInTx(tx, input),
+    );
+  }
+
+  /**
+   * Reusable transactional progress writer for both Planning and CE Prep.
+   */
+  async applyMilestoneProgressInTx(
+    tx: DrizzleDatabase,
+    input: LogProgressInput,
+  ) {
     const inputHash = this.hashObject({
       milestoneCode: input.milestoneCode,
       kind: input.kind,
@@ -330,27 +379,198 @@ export class PlanningService {
       note: input.note ?? null,
     });
 
+    const existingEntry = await this.repo.findProgressByClientRequestId(
+      input.clientRequestId,
+      tx,
+    );
+    if (existingEntry) {
+      if (existingEntry.inputHash !== inputHash) {
+        throw new ConflictException(
+          'clientRequestId was already used with different progress input.',
+        );
+      }
+      const [milestoneRow] = await tx
+        .select()
+        .from(milestones)
+        .where(eq(milestones.id, existingEntry.milestoneId))
+        .limit(1);
+      return {
+        idempotent: true,
+        entry: existingEntry,
+        milestone: milestoneRow,
+      };
+    }
+
+    const currentVersion = await this.repo.findCurrentPlanVersion(tx);
+    if (!currentVersion) {
+      throw new NotFoundException('No active Current Plan found.');
+    }
+
+    const milestoneRows = await tx
+      .select()
+      .from(milestones)
+      .where(eq(milestones.code, input.milestoneCode))
+      .for('update');
+    const milestone = milestoneRows[0];
+    if (!milestone) {
+      throw new NotFoundException(
+        `Milestone "${input.milestoneCode}" not found.`,
+      );
+    }
+
+    const [scheduleRow] = await tx
+      .select()
+      .from(milestoneSchedule)
+      .where(
+        and(
+          eq(milestoneSchedule.planVersionId, currentVersion.id),
+          eq(milestoneSchedule.milestoneId, milestone.id),
+        ),
+      )
+      .for('update');
+
+    if (!scheduleRow) {
+      throw new NotFoundException(
+        `Schedule for milestone "${input.milestoneCode}" not found on current plan.`,
+      );
+    }
+
+    const now = new Date();
+    const prevCompletedUnits = Number(milestone.completedUnits);
+    const nextCompletedUnits = fromHalfUnits(
+      toHalfUnits(prevCompletedUnits) + toHalfUnits(input.unitsDelta),
+    );
+    const prevRemaining = Number(scheduleRow.remainingEstimateDays);
+
+    let nextRemaining = prevRemaining;
+    let nextStatus: MilestoneStatus = milestone.status as MilestoneStatus;
+    let nextCompletedOn = milestone.completedOn;
+
+    if (input.completed) {
+      nextStatus = 'completed';
+      nextCompletedOn = input.actualDate;
+      nextRemaining = 0;
+    } else {
+      nextStatus = nextCompletedUnits > 0 ? 'in_progress' : 'pending';
+      if (input.remainingEstimateOverride !== undefined) {
+        nextRemaining = input.remainingEstimateOverride;
+      } else if (input.unitsDelta > 0) {
+        nextRemaining = Math.max(
+          0,
+          fromHalfUnits(
+            toHalfUnits(prevRemaining) - toHalfUnits(input.unitsDelta),
+          ),
+        );
+      }
+    }
+
+    const [entry] = await tx
+      .insert(progressEntries)
+      .values({
+        milestoneId: milestone.id,
+        kind: input.kind,
+        actualDate: input.actualDate,
+        unitsDelta: String(input.unitsDelta),
+        remainingEstimateOverride:
+          input.remainingEstimateOverride !== undefined
+            ? String(input.remainingEstimateOverride)
+            : null,
+        completed: input.completed,
+        note: input.note ?? null,
+        clientRequestId: input.clientRequestId,
+        inputHash,
+      })
+      .returning();
+
+    const [updatedMilestone] = await tx
+      .update(milestones)
+      .set({
+        status: nextStatus,
+        completedOn: nextCompletedOn,
+        completedUnits: String(nextCompletedUnits),
+        updatedAt: now,
+      })
+      .where(eq(milestones.id, milestone.id))
+      .returning();
+
+    await tx
+      .update(milestoneSchedule)
+      .set({
+        remainingEstimateDays: String(nextRemaining),
+        remainingEstimateAppliesAt: now,
+      })
+      .where(eq(milestoneSchedule.id, scheduleRow.id));
+
+    await this.repo.appendChangeEvent(tx, {
+      entityType: 'milestone',
+      entityId: milestone.id,
+      action:
+        input.kind === 'correction' ? 'progress_corrected' : 'progress_logged',
+      beforePayload: {
+        status: milestone.status,
+        completedOn: milestone.completedOn,
+        completedUnits: prevCompletedUnits,
+        remainingEstimateDays: prevRemaining,
+      },
+      afterPayload: {
+        status: nextStatus,
+        completedOn: nextCompletedOn,
+        completedUnits: nextCompletedUnits,
+        remainingEstimateDays: nextRemaining,
+      },
+      reason: input.note ?? null,
+    });
+
+    return {
+      idempotent: false,
+      entry,
+      milestone: updatedMilestone,
+      remainingEstimateDays: nextRemaining,
+    };
+  }
+
+  async correctProgress(progressEntryId: string, input: CorrectProgressInput) {
+    const inputHash = this.hashObject({
+      progressEntryId,
+      unitsDelta: input.unitsDelta,
+      actualDate: input.actualDate ?? null,
+      completed: input.completed ?? null,
+      note: input.note ?? null,
+    });
+
     return this.repo.db.transaction(async (tx) => {
-      const existingEntry = await this.repo.findProgressByClientRequestId(
+      const existingCorrection = await this.repo.findProgressByClientRequestId(
         input.clientRequestId,
         tx,
       );
-      if (existingEntry) {
-        if (existingEntry.inputHash !== inputHash) {
+      if (existingCorrection) {
+        if (existingCorrection.inputHash !== inputHash) {
           throw new ConflictException(
-            'clientRequestId was already used with different progress input.',
+            'clientRequestId was already used with different correction input.',
           );
         }
         const [milestoneRow] = await tx
           .select()
           .from(milestones)
-          .where(eq(milestones.id, existingEntry.milestoneId))
+          .where(eq(milestones.id, existingCorrection.milestoneId))
           .limit(1);
         return {
           idempotent: true,
-          entry: existingEntry,
+          entry: existingCorrection,
           milestone: milestoneRow,
         };
+      }
+
+      const targetRows = await tx
+        .select()
+        .from(progressEntries)
+        .where(eq(progressEntries.id, progressEntryId))
+        .for('update');
+      const targetEntry = targetRows[0];
+      if (!targetEntry) {
+        throw new NotFoundException(
+          `Progress entry "${progressEntryId}" not found.`,
+        );
       }
 
       const currentVersion = await this.repo.findCurrentPlanVersion(tx);
@@ -358,17 +578,11 @@ export class PlanningService {
         throw new NotFoundException('No active Current Plan found.');
       }
 
-      const milestoneRows = await tx
+      const [milestone] = await tx
         .select()
         .from(milestones)
-        .where(eq(milestones.code, input.milestoneCode))
+        .where(eq(milestones.id, targetEntry.milestoneId))
         .for('update');
-      const milestone = milestoneRows[0];
-      if (!milestone) {
-        throw new NotFoundException(
-          `Milestone "${input.milestoneCode}" not found.`,
-        );
-      }
 
       const [scheduleRow] = await tx
         .select()
@@ -381,54 +595,44 @@ export class PlanningService {
         )
         .for('update');
 
-      if (!scheduleRow) {
-        throw new NotFoundException(
-          `Schedule for milestone "${input.milestoneCode}" not found on current plan.`,
-        );
-      }
-
       const now = new Date();
+      const oldEntryUnits = Number(targetEntry.unitsDelta);
+      const deltaDiffHalf =
+        toHalfUnits(input.unitsDelta) - toHalfUnits(oldEntryUnits);
+
       const prevCompletedUnits = Number(milestone.completedUnits);
-      const nextCompletedUnits = fromHalfUnits(
-        toHalfUnits(prevCompletedUnits) + toHalfUnits(input.unitsDelta),
+      const nextCompletedUnits = Math.max(
+        0,
+        fromHalfUnits(toHalfUnits(prevCompletedUnits) + deltaDiffHalf),
       );
       const prevRemaining = Number(scheduleRow.remainingEstimateDays);
+      const originalEst = Number(scheduleRow.originalEstimateDays);
+      const nextRemaining = Math.min(
+        originalEst,
+        Math.max(0, fromHalfUnits(toHalfUnits(prevRemaining) - deltaDiffHalf)),
+      );
 
-      let nextRemaining = prevRemaining;
-      let nextStatus: MilestoneStatus = milestone.status as MilestoneStatus;
-      let nextCompletedOn = milestone.completedOn;
+      const nextCompleted = input.completed ?? targetEntry.completed;
+      const nextActualDate = input.actualDate ?? targetEntry.actualDate;
+      const nextStatus: MilestoneStatus = nextCompleted
+        ? 'completed'
+        : nextCompletedUnits > 0
+          ? 'in_progress'
+          : 'pending';
+      const nextCompletedOn = nextCompleted ? nextActualDate : null;
 
-      if (input.completed) {
-        nextStatus = 'completed';
-        nextCompletedOn = input.actualDate;
-        nextRemaining = 0;
-      } else {
-        nextStatus = nextCompletedUnits > 0 ? 'in_progress' : 'pending';
-        if (input.remainingEstimateOverride !== undefined) {
-          nextRemaining = input.remainingEstimateOverride;
-        } else if (input.unitsDelta > 0) {
-          nextRemaining = Math.max(
-            0,
-            fromHalfUnits(
-              toHalfUnits(prevRemaining) - toHalfUnits(input.unitsDelta),
-            ),
-          );
-        }
-      }
-
-      const [entry] = await tx
+      // Record a new correction entry for idempotency & auditability
+      const [correctionEntry] = await tx
         .insert(progressEntries)
         .values({
           milestoneId: milestone.id,
-          kind: input.kind,
-          actualDate: input.actualDate,
-          unitsDelta: String(input.unitsDelta),
-          remainingEstimateOverride:
-            input.remainingEstimateOverride !== undefined
-              ? String(input.remainingEstimateOverride)
-              : null,
-          completed: input.completed,
-          note: input.note ?? null,
+          kind: 'correction',
+          actualDate: nextActualDate,
+          unitsDelta: String(fromHalfUnits(deltaDiffHalf)),
+          completed: nextCompleted,
+          note:
+            input.note ??
+            `Correction of entry ${progressEntryId} (${oldEntryUnits} -> ${input.unitsDelta})`,
           clientRequestId: input.clientRequestId,
           inputHash,
         })
@@ -454,22 +658,21 @@ export class PlanningService {
         .where(eq(milestoneSchedule.id, scheduleRow.id));
 
       await this.repo.appendChangeEvent(tx, {
-        entityType: 'milestone',
-        entityId: milestone.id,
-        action:
-          input.kind === 'correction'
-            ? 'progress_corrected'
-            : 'progress_logged',
+        entityType: 'progress_entry',
+        entityId: targetEntry.id,
+        action: 'progress_corrected',
         beforePayload: {
-          status: milestone.status,
-          completedOn: milestone.completedOn,
-          completedUnits: prevCompletedUnits,
+          unitsDelta: oldEntryUnits,
+          actualDate: targetEntry.actualDate,
+          completed: targetEntry.completed,
+          milestoneCompletedUnits: prevCompletedUnits,
           remainingEstimateDays: prevRemaining,
         },
         afterPayload: {
-          status: nextStatus,
-          completedOn: nextCompletedOn,
-          completedUnits: nextCompletedUnits,
+          unitsDelta: input.unitsDelta,
+          actualDate: nextActualDate,
+          completed: nextCompleted,
+          milestoneCompletedUnits: nextCompletedUnits,
           remainingEstimateDays: nextRemaining,
         },
         reason: input.note ?? null,
@@ -477,7 +680,7 @@ export class PlanningService {
 
       return {
         idempotent: false,
-        entry,
+        entry: correctionEntry,
         milestone: updatedMilestone,
         remainingEstimateDays: nextRemaining,
       };
@@ -486,9 +689,66 @@ export class PlanningService {
 
   async updateCurrentCapacity(input: UpdateCapacityInput) {
     return this.repo.db.transaction(async (tx) => {
-      const currentVersion = await this.repo.findCurrentPlanVersion(tx);
+      let currentVersion = await this.repo.findCurrentPlanVersion(tx);
       if (!currentVersion) {
         throw new NotFoundException('No active Current Plan found.');
+      }
+
+      // Never mutate day_capacity on the immutable Base Plan row
+      if (currentVersion.kind === 'base') {
+        const baseSnap = await this.repo.loadPlanSnapshot(currentVersion, tx);
+        await tx
+          .update(planVersions)
+          .set({ isCurrent: false })
+          .where(eq(planVersions.id, currentVersion.id));
+
+        const [forkedVersion] = await tx
+          .insert(planVersions)
+          .values({
+            versionNumber: currentVersion.versionNumber + 1,
+            kind: 'approved',
+            parentVersionId: currentVersion.id,
+            isCurrent: true,
+            approvalReason: input.reason ?? 'Capacity adjustment',
+          })
+          .returning();
+
+        if (baseSnap.schedules.length > 0) {
+          await tx.insert(milestoneSchedule).values(
+            baseSnap.schedules.map((s) => ({
+              planVersionId: forkedVersion.id,
+              milestoneId: s.milestoneId,
+              startDate: s.startDate,
+              dueDate: s.dueDate,
+              originalEstimateDays: s.originalEstimateDays,
+              remainingEstimateDays: s.remainingEstimateDays,
+              remainingEstimateAppliesAt: s.remainingEstimateAppliesAt,
+              policy: s.policy,
+              allocatedDays: s.allocatedDays,
+            })),
+          );
+        }
+        if (baseSnap.dependencies.length > 0) {
+          await tx.insert(milestoneDependencies).values(
+            baseSnap.dependencies.map((d) => ({
+              planVersionId: forkedVersion.id,
+              predecessorId: d.predecessorId,
+              successorId: d.successorId,
+            })),
+          );
+        }
+        if (baseSnap.capacities.length > 0) {
+          await tx.insert(dayCapacity).values(
+            baseSnap.capacities.map((c) => ({
+              planVersionId: forkedVersion.id,
+              date: c.date,
+              capacityUnits: c.capacityUnits,
+              purpose: c.purpose,
+              consumedAsContingency: c.consumedAsContingency,
+            })),
+          );
+        }
+        currentVersion = forkedVersion;
       }
 
       const [existing] = await tx
@@ -971,6 +1231,11 @@ export class PlanningService {
           status: m.status,
           completedOn: m.completedOn,
           completedUnits: Number(m.completedUnits),
+          liveActuals: {
+            status: m.status,
+            completedOn: m.completedOn,
+            completedUnits: Number(m.completedUnits),
+          },
           startDate: s?.startDate ?? null,
           dueDate: s?.dueDate ?? null,
           originalEstimateDays: s ? Number(s.originalEstimateDays) : null,

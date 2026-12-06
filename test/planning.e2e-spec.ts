@@ -573,4 +573,139 @@ describe('Planning Engine and Calendar (e2e)', () => {
         .conflicts[0].type,
     ).toBe('fixed_deadline_infeasible');
   });
+
+  it('preserves Base Plan immutability across mutations, distinguishes late completion from postponement, and supports progress corrections', async () => {
+    const initialBase = await request(app.getHttpServer())
+      .post('/plans/base')
+      .set('Cookie', authCookie)
+      .send(buildDec2026BasePayload())
+      .expect(201);
+
+    const initialBaseBody = initialBase.body as {
+      capacities: Array<{
+        date: string;
+        capacityUnits: number;
+        purpose: string;
+      }>;
+      milestones: Array<{
+        code: string;
+        startDate: string;
+        dueDate: string;
+        originalEstimateDays: number;
+      }>;
+    };
+
+    const logRes = await request(app.getHttpServer())
+      .post('/progress')
+      .set('Cookie', authCookie)
+      .send({
+        milestoneCode: 'A',
+        kind: 'work',
+        actualDate: '2026-12-07',
+        unitsDelta: 1.5,
+        completed: false,
+        clientRequestId: 'p8-log-1',
+      })
+      .expect(200);
+    const entryId = (logRes.body as { entry: { id: string } }).entry.id;
+
+    const prevBeforeCorrection = await request(app.getHttpServer())
+      .post('/plans/preview')
+      .set('Cookie', authCookie)
+      .expect(200);
+    const propId = (prevBeforeCorrection.body as { proposalId: string })
+      .proposalId;
+
+    const corrRes = await request(app.getHttpServer())
+      .post(`/progress/${entryId}/correct`)
+      .set('Cookie', authCookie)
+      .send({
+        unitsDelta: 1.0,
+        note: 'Actually finished 1.0 study day',
+        clientRequestId: 'p8-corr-1',
+      })
+      .expect(200);
+    expect(
+      (corrRes.body as { remainingEstimateDays: number }).remainingEstimateDays,
+    ).toBe(1);
+
+    await request(app.getHttpServer())
+      .post(`/plans/proposals/${propId}/approve`)
+      .set('Cookie', authCookie)
+      .send({ idempotencyKey: 'p8-stale-after-corr' })
+      .expect(409);
+
+    await request(app.getHttpServer())
+      .patch('/plans/current/capacity')
+      .set('Cookie', authCookie)
+      .send({
+        date: '2026-12-12',
+        capacityUnits: 0,
+        purpose: 'unavailable',
+        reason: 'Personal commitment',
+      })
+      .expect(200);
+
+    const rereadBase = await request(app.getHttpServer())
+      .get('/plans/base')
+      .set('Cookie', authCookie)
+      .expect(200);
+    const rereadBody = rereadBase.body as typeof initialBaseBody;
+    expect(rereadBody.capacities).toEqual(initialBaseBody.capacities);
+    expect(
+      rereadBody.milestones.map((m) => ({
+        code: m.code,
+        startDate: m.startDate,
+        dueDate: m.dueDate,
+        originalEstimateDays: m.originalEstimateDays,
+      })),
+    ).toEqual(
+      initialBaseBody.milestones.map((m) => ({
+        code: m.code,
+        startDate: m.startDate,
+        dueDate: m.dueDate,
+        originalEstimateDays: m.originalEstimateDays,
+      })),
+    );
+
+    await request(app.getHttpServer())
+      .post('/progress')
+      .set('Cookie', authCookie)
+      .send({
+        milestoneCode: 'A',
+        kind: 'completion',
+        actualDate: '2026-12-09',
+        unitsDelta: 1,
+        completed: true,
+        clientRequestId: 'p8-complete-a-late',
+      })
+      .expect(200);
+
+    const compareRes = await request(app.getHttpServer())
+      .get('/plans/compare')
+      .set('Cookie', authCookie)
+      .expect(200);
+    const aComp = (
+      compareRes.body as {
+        milestones: Array<{
+          code: string;
+          agreedDeadline: string;
+          completedOn: string;
+          completedLate: boolean;
+          daysLate: number;
+          postponementCount: number;
+          wasPostponed: boolean;
+        }>;
+      }
+    ).milestones.find((m) => m.code === 'A')!;
+
+    expect(aComp).toMatchObject({
+      agreedDeadline: '2026-12-08',
+      completedOn: '2026-12-09',
+      completedLate: true,
+      daysLate: 1,
+      postponementCount: 0,
+      wasPostponed: false,
+    });
+  });
 });

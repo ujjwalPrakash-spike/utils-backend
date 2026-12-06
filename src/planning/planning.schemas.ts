@@ -94,6 +94,16 @@ export const logProgressSchema = z.object({
 
 export type LogProgressInput = z.infer<typeof logProgressSchema>;
 
+export const correctProgressSchema = z.object({
+  unitsDelta: halfDayUnitsSchema,
+  actualDate: localDateSchema.optional(),
+  completed: z.boolean().optional(),
+  note: z.string().max(1000).optional(),
+  clientRequestId: z.string().min(1),
+});
+
+export type CorrectProgressInput = z.infer<typeof correctProgressSchema>;
+
 export const updateCapacitySchema = z.object({
   date: localDateSchema,
   capacityUnits: halfDayUnitsSchema,
