@@ -128,6 +128,7 @@ export type ApproveProposalInput = z.infer<typeof approveProposalSchema>;
 export const calendarQuerySchema = z.object({
   from: localDateSchema,
   to: localDateSchema,
+  workspace: z.enum(['ce', 'placement', 'social']).optional(),
 });
 
 export type CalendarQueryInput = z.infer<typeof calendarQuerySchema>;

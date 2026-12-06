@@ -139,13 +139,14 @@ export class PlanningRepository {
     planVersionId: string,
     from: string,
     to: string,
+    workspace?: string,
     tx: DrizzleDatabase = this.database.db,
   ): Promise<{
     capacities: DayCapacityRecord[];
     schedules: MilestoneScheduleRecord[];
     milestones: MilestoneRecord[];
   }> {
-    const [capacities, schedules, milestoneRows] = await Promise.all([
+    const [capacities, schedules, milestoneRows, goalRows] = await Promise.all([
       tx
         .select()
         .from(dayCapacity)
@@ -162,9 +163,16 @@ export class PlanningRepository {
         .from(milestoneSchedule)
         .where(eq(milestoneSchedule.planVersionId, planVersionId)),
       tx.select().from(milestones).orderBy(asc(milestones.code)),
+      workspace
+        ? tx.select().from(goals).where(eq(goals.workspace, workspace))
+        : Promise.resolve([] as GoalRecord[]),
     ]);
 
-    return { capacities, schedules, milestones: milestoneRows };
+    const filteredMilestones = workspace
+      ? milestoneRows.filter((m) => goalRows.some((g) => g.id === m.goalId))
+      : milestoneRows;
+
+    return { capacities, schedules, milestones: filteredMilestones };
   }
 
   async appendChangeEvent(

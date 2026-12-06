@@ -1,5 +1,8 @@
 import { z } from 'zod';
-import { localDateSchema } from '../planning/planning.schemas';
+import {
+  halfDayUnitsSchema,
+  localDateSchema,
+} from '../planning/planning.schemas';
 
 export const createChapterSchema = z.object({
   subject: z.string().min(1),
@@ -63,3 +66,54 @@ export const recordAssessmentSchema = z
   });
 
 export type RecordAssessmentInput = z.infer<typeof recordAssessmentSchema>;
+
+export const ceSessionItemInputSchema = z.object({
+  assignmentId: z.string().uuid(),
+  inputMode: z.enum(['delta', 'cumulative']),
+  value: z.number().int().min(0),
+  bookmark: z.string().optional(),
+  flaggedItems: z.array(z.string()).optional(),
+  milestoneUnitsDelta: halfDayUnitsSchema.optional(),
+});
+
+export const logCeSessionSchema = z.object({
+  chapterId: z.string().uuid(),
+  actualDate: localDateSchema,
+  manualConfidence: z.number().int().min(1).max(5).optional(),
+  note: z.string().max(1000).optional(),
+  clientRequestId: z.string().min(1),
+  items: z.array(ceSessionItemInputSchema).min(1),
+});
+
+export type LogCeSessionInput = z.infer<typeof logCeSessionSchema>;
+
+export const correctCeSessionSchema = z.object({
+  clientRequestId: z.string().min(1),
+  note: z.string().max(1000).optional(),
+  items: z
+    .array(
+      z.object({
+        assignmentId: z.string().uuid(),
+        inputMode: z.enum(['delta', 'cumulative']),
+        value: z.number().int().min(0),
+        bookmark: z.string().optional(),
+        flaggedItems: z.array(z.string()).optional(),
+      }),
+    )
+    .min(1),
+});
+
+export type CorrectCeSessionInput = z.infer<typeof correctCeSessionSchema>;
+
+export const confirmChapterCompletionSchema = z.object({
+  actualDate: localDateSchema,
+  intervalDays: z.number().int().min(1).max(90).default(3),
+  revisionEstimateDays: halfDayUnitsSchema
+    .refine((v) => v > 0, { message: 'revisionEstimateDays must be > 0' })
+    .default(0.5),
+  note: z.string().max(500).optional(),
+});
+
+export type ConfirmChapterCompletionInput = z.infer<
+  typeof confirmChapterCompletionSchema
+>;

@@ -9,6 +9,7 @@ import * as crypto from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
 import type { DrizzleDatabase } from '../database/database.service';
 import {
+  ceRevisions,
   changeEvents,
   dayCapacity,
   type DayCapacityRecord,
@@ -971,8 +972,9 @@ export class PlanningService {
         output.milestones.map((s) => [s.milestoneId, s]),
       );
 
-      await tx.insert(milestoneSchedule).values(
-        snapshot.milestones.map((m) => {
+      const newScheduleRows = snapshot.milestones
+        .filter((m) => oldSchedByMilestoneId.has(m.id))
+        .map((m) => {
           const oldSched = oldSchedByMilestoneId.get(m.id)!;
           const nextSched = scheduledByMilestoneId.get(m.id)!;
           return {
@@ -986,8 +988,37 @@ export class PlanningService {
             policy: oldSched.policy,
             allocatedDays: nextSched.allocatedDays,
           };
-        }),
-      );
+        });
+
+      const additions = proposal.pendingAdditions ?? [];
+      for (const add of additions) {
+        newScheduleRows.push({
+          planVersionId: newVersion.id,
+          milestoneId: add.milestoneId,
+          startDate: add.startDate,
+          dueDate: add.dueDate,
+          originalEstimateDays: String(add.estimateDays),
+          remainingEstimateDays: String(add.estimateDays),
+          remainingEstimateAppliesAt: null,
+          policy: 'movable',
+          allocatedDays: add.allocatedDays,
+        });
+      }
+
+      if (newScheduleRows.length > 0) {
+        await tx.insert(milestoneSchedule).values(newScheduleRows);
+      }
+
+      for (const add of additions) {
+        await tx
+          .update(ceRevisions)
+          .set({
+            status: 'approved',
+            approvedDate: add.dueDate,
+            updatedAt: new Date(),
+          })
+          .where(eq(ceRevisions.id, add.ceRevisionId));
+      }
 
       if (snapshot.dependencies.length > 0) {
         await tx.insert(milestoneDependencies).values(
@@ -1064,6 +1095,7 @@ export class PlanningService {
       currentVersion.id,
       query.from,
       query.to,
+      query.workspace,
     );
 
     const milestoneById = new Map(milestoneRows.map((m) => [m.id, m]));
@@ -1133,24 +1165,26 @@ export class PlanningService {
         targetDate: g.targetDate,
         isProtected: g.isProtected,
       })),
-      milestones: snapshot.milestones.map((m) => {
-        const s = schedByMilestoneId.get(m.id)!;
-        return {
-          id: m.id,
-          code: m.code,
-          title: m.title,
-          goalId: m.goalId,
-          kind: m.kind,
-          status: m.status as MilestoneStatus,
-          completedOn: m.completedOn,
-          startDate: s.startDate,
-          dueDate: s.dueDate,
-          originalEstimateDays: Number(s.originalEstimateDays),
-          remainingEstimateDays: Number(s.remainingEstimateDays),
-          policy: s.policy as MilestonePolicy,
-          allocatedDays: s.allocatedDays ?? {},
-        };
-      }),
+      milestones: snapshot.milestones
+        .filter((m) => schedByMilestoneId.has(m.id))
+        .map((m) => {
+          const s = schedByMilestoneId.get(m.id)!;
+          return {
+            id: m.id,
+            code: m.code,
+            title: m.title,
+            goalId: m.goalId,
+            kind: m.kind,
+            status: m.status as MilestoneStatus,
+            completedOn: m.completedOn,
+            startDate: s.startDate,
+            dueDate: s.dueDate,
+            originalEstimateDays: Number(s.originalEstimateDays),
+            remainingEstimateDays: Number(s.remainingEstimateDays),
+            policy: s.policy as MilestonePolicy,
+            allocatedDays: s.allocatedDays ?? {},
+          };
+        }),
       dependencies: snapshot.dependencies.map((d) => ({
         predecessorId: milestoneById.get(d.predecessorId)!.id,
         successorId: milestoneById.get(d.successorId)!.id,
@@ -1163,7 +1197,7 @@ export class PlanningService {
     };
   }
 
-  private computeFactRevision(snapshot: PlanSnapshotData): string {
+  computeFactRevision(snapshot: PlanSnapshotData): string {
     const canonical = {
       versionId: snapshot.version.id,
       milestones: [...snapshot.milestones]

@@ -13,8 +13,11 @@ import {
 } from '@nestjs/common';
 import { z } from 'zod';
 import {
+  confirmChapterCompletionSchema,
+  correctCeSessionSchema,
   createAssignmentSchema,
   createChapterSchema,
+  logCeSessionSchema,
   recordAssessmentSchema,
   updateAssignmentSchema,
 } from './ce.schemas';
@@ -85,5 +88,39 @@ export class CeController {
   @Get('readiness')
   getReadinessLevels() {
     return this.ceService.getReadinessLevels();
+  }
+
+  @Get('home')
+  getHomeReadModel() {
+    return this.ceService.getHomeReadModel();
+  }
+
+  @Post('sessions')
+  @HttpCode(HttpStatus.OK)
+  logStudyBurst(@Body() body: unknown) {
+    return this.ceService.logStudyBurst(parseOrThrow(logCeSessionSchema, body));
+  }
+
+  @Patch('sessions/:id')
+  correctStudySession(
+    @Param('id', new ParseUUIDPipe()) sessionId: string,
+    @Body() body: unknown,
+  ) {
+    return this.ceService.correctStudySession(
+      sessionId,
+      parseOrThrow(correctCeSessionSchema, body),
+    );
+  }
+
+  @Post('chapters/:id/complete')
+  @HttpCode(HttpStatus.OK)
+  confirmFirstPassCompletion(
+    @Param('id', new ParseUUIDPipe()) chapterId: string,
+    @Body() body: unknown,
+  ) {
+    return this.ceService.confirmFirstPassCompletion(
+      chapterId,
+      parseOrThrow(confirmChapterCompletionSchema, body),
+    );
   }
 }

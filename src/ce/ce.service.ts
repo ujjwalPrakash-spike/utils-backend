@@ -1,21 +1,35 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { eq } from 'drizzle-orm';
+import * as crypto from 'node:crypto';
+import { and, eq, inArray } from 'drizzle-orm';
 import {
   assessmentResults,
   ceAssignments,
   ceChapters,
+  ceRevisions,
+  ceSessionItems,
+  ceSessions,
+  goals,
+  milestones,
+  scheduleProposals,
   type CeAssignmentRecord,
   type CeChapterRecord,
   type MilestoneScheduleRecord,
 } from '../database/schema';
+import { addDays, compareDates } from '../planning/date-utils';
+import { PlanningRepository } from '../planning/planning.repository';
+import { PlanningService } from '../planning/planning.service';
 import { CeRepository } from './ce.repository';
 import type {
+  ConfirmChapterCompletionInput,
+  CorrectCeSessionInput,
   CreateAssignmentInput,
   CreateChapterInput,
+  LogCeSessionInput,
   RecordAssessmentInput,
   UpdateAssignmentInput,
 } from './ce.schemas';
@@ -31,7 +45,11 @@ export interface ReadinessLevelStatus {
 
 @Injectable()
 export class CeService {
-  constructor(private readonly repo: CeRepository) {}
+  constructor(
+    private readonly repo: CeRepository,
+    private readonly planningService: PlanningService,
+    private readonly planningRepo: PlanningRepository,
+  ) {}
 
   async createChapter(input: CreateChapterInput) {
     let milestoneId: string | null = null;
@@ -485,5 +503,680 @@ export class CeService {
       pendingRevisionCount: revisions.filter((r) => r.status === 'pending')
         .length,
     };
+  }
+
+  async logStudyBurst(input: LogCeSessionInput) {
+    const inputHash = this.hashObject({
+      chapterId: input.chapterId,
+      actualDate: input.actualDate,
+      manualConfidence: input.manualConfidence ?? null,
+      note: input.note ?? null,
+      items: input.items,
+    });
+
+    return this.repo.db.transaction(async (tx) => {
+      const [existingSession] = await tx
+        .select()
+        .from(ceSessions)
+        .where(eq(ceSessions.clientRequestId, input.clientRequestId))
+        .limit(1);
+
+      if (existingSession) {
+        if (existingSession.inputHash !== inputHash) {
+          throw new ConflictException(
+            'clientRequestId was already used with different session input.',
+          );
+        }
+        const detail = await this.getChapterDetailInTx(
+          existingSession.chapterId,
+          tx,
+        );
+        return {
+          idempotent: true,
+          session: existingSession,
+          chapter: detail,
+        };
+      }
+
+      const [chapter] = await tx
+        .select()
+        .from(ceChapters)
+        .where(eq(ceChapters.id, input.chapterId))
+        .for('update');
+      if (!chapter) {
+        throw new NotFoundException(
+          `CE chapter "${input.chapterId}" not found.`,
+        );
+      }
+
+      const assignmentIds = [
+        ...new Set(input.items.map((i) => i.assignmentId)),
+      ];
+      const assignmentRows = await tx
+        .select()
+        .from(ceAssignments)
+        .where(inArray(ceAssignments.id, assignmentIds))
+        .for('update');
+      const assignmentMap = new Map(assignmentRows.map((a) => [a.id, a]));
+
+      const [session] = await tx
+        .insert(ceSessions)
+        .values({
+          chapterId: chapter.id,
+          actualDate: input.actualDate,
+          manualConfidence: input.manualConfidence ?? null,
+          note: input.note ?? null,
+          clientRequestId: input.clientRequestId,
+          inputHash,
+        })
+        .returning();
+
+      const now = new Date();
+      for (let idx = 0; idx < input.items.length; idx++) {
+        const item = input.items[idx];
+        const assignment = assignmentMap.get(item.assignmentId);
+        if (!assignment || assignment.chapterId !== chapter.id) {
+          throw new BadRequestException(
+            `Assignment "${item.assignmentId}" does not belong to chapter "${chapter.id}".`,
+          );
+        }
+        if (assignment.passNumber !== chapter.currentPass) {
+          throw new BadRequestException(
+            `Assignment "${item.assignmentId}" belongs to pass ${assignment.passNumber}, not active pass ${chapter.currentPass}.`,
+          );
+        }
+
+        const quantityDelta =
+          item.inputMode === 'delta'
+            ? item.value
+            : item.value - assignment.completedCount;
+
+        if (quantityDelta < 0) {
+          throw new BadRequestException(
+            `Cumulative count (${item.value}) cannot be less than current completedCount (${assignment.completedCount}); use session correction instead.`,
+          );
+        }
+
+        const nextCompleted = assignment.completedCount + quantityDelta;
+        if (nextCompleted > assignment.targetCount) {
+          throw new BadRequestException(
+            `Assignment "${assignment.resourceName}" would exceed targetCount (${nextCompleted} > ${assignment.targetCount}).`,
+          );
+        }
+
+        const mergedFlags = item.flaggedItems
+          ? [...new Set([...assignment.flaggedItems, ...item.flaggedItems])]
+          : assignment.flaggedItems;
+
+        const updatedAssignmentSnapshot = {
+          ...assignment,
+          completedCount: nextCompleted,
+        };
+        const nextBookmark =
+          item.bookmark !== undefined
+            ? item.bookmark
+            : (this.computeNextSequentialItem(updatedAssignmentSnapshot) ??
+              'Completed');
+
+        await tx
+          .update(ceAssignments)
+          .set({
+            completedCount: nextCompleted,
+            bookmark: nextBookmark,
+            flaggedItems: mergedFlags,
+            updatedAt: now,
+          })
+          .where(eq(ceAssignments.id, assignment.id));
+
+        // Update local map in case the same assignment is referenced twice in one burst
+        assignment.completedCount = nextCompleted;
+        assignment.bookmark = nextBookmark;
+        assignment.flaggedItems = mergedFlags;
+
+        let linkedProgressId: string | null = null;
+        const targetMilestoneId = assignment.milestoneId ?? chapter.milestoneId;
+        if (
+          item.milestoneUnitsDelta &&
+          item.milestoneUnitsDelta > 0 &&
+          targetMilestoneId
+        ) {
+          const [milestoneRow] = await tx
+            .select()
+            .from(milestones)
+            .where(eq(milestones.id, targetMilestoneId))
+            .limit(1);
+          if (milestoneRow) {
+            const progRes =
+              await this.planningService.applyMilestoneProgressInTx(tx, {
+                milestoneCode: milestoneRow.code,
+                kind: 'work',
+                actualDate: input.actualDate,
+                unitsDelta: item.milestoneUnitsDelta,
+                completed: false,
+                note: input.note,
+                clientRequestId: `${input.clientRequestId}:item:${idx}`,
+              });
+            linkedProgressId = progRes.entry.id;
+          }
+        }
+
+        await tx.insert(ceSessionItems).values({
+          sessionId: session.id,
+          assignmentId: assignment.id,
+          progressEntryId: linkedProgressId,
+          inputMode: item.inputMode,
+          quantityDelta,
+          bookmark: nextBookmark,
+          flaggedItems: item.flaggedItems ?? [],
+        });
+      }
+
+      if (input.manualConfidence !== undefined) {
+        await tx
+          .update(ceChapters)
+          .set({
+            manualConfidence: input.manualConfidence,
+            updatedAt: now,
+          })
+          .where(eq(ceChapters.id, chapter.id));
+      }
+
+      await this.planningRepo.appendChangeEvent(tx, {
+        entityType: 'ce_session',
+        entityId: session.id,
+        action: 'ce_session_logged',
+        afterPayload: {
+          chapterId: chapter.id,
+          actualDate: input.actualDate,
+          itemCount: input.items.length,
+        },
+        reason: input.note ?? null,
+      });
+
+      const detail = await this.getChapterDetailInTx(chapter.id, tx);
+      return {
+        idempotent: false,
+        session,
+        chapter: detail,
+      };
+    });
+  }
+
+  async correctStudySession(sessionId: string, input: CorrectCeSessionInput) {
+    return this.repo.db.transaction(async (tx) => {
+      const [session] = await tx
+        .select()
+        .from(ceSessions)
+        .where(eq(ceSessions.id, sessionId))
+        .for('update');
+      if (!session) {
+        throw new NotFoundException(`CE session "${sessionId}" not found.`);
+      }
+
+      const [chapter] = await tx
+        .select()
+        .from(ceChapters)
+        .where(eq(ceChapters.id, session.chapterId))
+        .for('update');
+      if (!chapter) {
+        throw new NotFoundException(
+          `CE chapter "${session.chapterId}" not found.`,
+        );
+      }
+
+      const sessionItems = await tx
+        .select()
+        .from(ceSessionItems)
+        .where(eq(ceSessionItems.sessionId, session.id))
+        .for('update');
+      const itemByAssignmentId = new Map(
+        sessionItems.map((i) => [i.assignmentId, i]),
+      );
+
+      const assignmentIds = [
+        ...new Set(input.items.map((i) => i.assignmentId)),
+      ];
+      const assignmentRows = await tx
+        .select()
+        .from(ceAssignments)
+        .where(inArray(ceAssignments.id, assignmentIds))
+        .for('update');
+      const assignmentMap = new Map(assignmentRows.map((a) => [a.id, a]));
+
+      const now = new Date();
+      const beforeItems: Array<{
+        assignmentId: string;
+        quantityDelta: number;
+      }> = [];
+      const afterItems: Array<{ assignmentId: string; quantityDelta: number }> =
+        [];
+
+      for (const corr of input.items) {
+        const existingItem = itemByAssignmentId.get(corr.assignmentId);
+        const assignment = assignmentMap.get(corr.assignmentId);
+        if (!existingItem || !assignment) {
+          throw new BadRequestException(
+            `Assignment "${corr.assignmentId}" was not part of session "${sessionId}".`,
+          );
+        }
+
+        const newDelta =
+          corr.inputMode === 'delta'
+            ? corr.value
+            : corr.value -
+              (assignment.completedCount - existingItem.quantityDelta);
+
+        if (newDelta < 0) {
+          throw new BadRequestException(
+            `Corrected quantity cannot be negative (${newDelta}).`,
+          );
+        }
+
+        const diff = newDelta - existingItem.quantityDelta;
+        const nextCompleted = assignment.completedCount + diff;
+        if (nextCompleted < 0 || nextCompleted > assignment.targetCount) {
+          throw new BadRequestException(
+            `Corrected completedCount (${nextCompleted}) out of bounds [0, ${assignment.targetCount}].`,
+          );
+        }
+
+        beforeItems.push({
+          assignmentId: assignment.id,
+          quantityDelta: existingItem.quantityDelta,
+        });
+        afterItems.push({
+          assignmentId: assignment.id,
+          quantityDelta: newDelta,
+        });
+
+        const nextBookmark =
+          corr.bookmark !== undefined
+            ? corr.bookmark
+            : (this.computeNextSequentialItem({
+                ...assignment,
+                completedCount: nextCompleted,
+              }) ?? 'Completed');
+
+        await tx
+          .update(ceSessionItems)
+          .set({
+            quantityDelta: newDelta,
+            inputMode: corr.inputMode,
+            bookmark: nextBookmark,
+            flaggedItems: corr.flaggedItems ?? existingItem.flaggedItems,
+          })
+          .where(eq(ceSessionItems.id, existingItem.id));
+
+        await tx
+          .update(ceAssignments)
+          .set({
+            completedCount: nextCompleted,
+            bookmark: nextBookmark,
+            updatedAt: now,
+          })
+          .where(eq(ceAssignments.id, assignment.id));
+
+        assignment.completedCount = nextCompleted;
+      }
+
+      // Check if correction undermines an already confirmed completion or pending revision
+      const consequences: string[] = [];
+      const allAssignments = await tx
+        .select()
+        .from(ceAssignments)
+        .where(
+          and(
+            eq(ceAssignments.chapterId, chapter.id),
+            eq(ceAssignments.passNumber, chapter.currentPass),
+          ),
+        );
+      const allSatisfied = allAssignments.every(
+        (a) => a.completedCount >= a.targetCount,
+      );
+
+      if (chapter.firstPassCompletedOn && !allSatisfied) {
+        await tx
+          .update(ceChapters)
+          .set({ firstPassCompletedOn: null, updatedAt: now })
+          .where(eq(ceChapters.id, chapter.id));
+        consequences.push(
+          'First-pass completion cleared because assignment progress dropped below target.',
+        );
+
+        const undermined = await tx
+          .update(ceRevisions)
+          .set({ status: 'undermined', updatedAt: now })
+          .where(
+            and(
+              eq(ceRevisions.chapterId, chapter.id),
+              eq(ceRevisions.status, 'pending'),
+            ),
+          )
+          .returning();
+        if (undermined.length > 0) {
+          consequences.push(
+            `Marked ${undermined.length} pending revision suggestion(s) as undermined.`,
+          );
+        }
+      }
+
+      await this.planningRepo.appendChangeEvent(tx, {
+        entityType: 'ce_session',
+        entityId: session.id,
+        action: 'ce_session_corrected',
+        beforePayload: { items: beforeItems },
+        afterPayload: { items: afterItems, consequences },
+        reason: input.note ?? null,
+      });
+
+      const detail = await this.getChapterDetailInTx(chapter.id, tx);
+      return {
+        session,
+        consequences,
+        chapter: detail,
+      };
+    });
+  }
+
+  async confirmFirstPassCompletion(
+    chapterId: string,
+    input: ConfirmChapterCompletionInput,
+  ) {
+    return this.repo.db.transaction(async (tx) => {
+      const [chapter] = await tx
+        .select()
+        .from(ceChapters)
+        .where(eq(ceChapters.id, chapterId))
+        .for('update');
+      if (!chapter) {
+        throw new NotFoundException(`CE chapter "${chapterId}" not found.`);
+      }
+
+      const passAssignments = await tx
+        .select()
+        .from(ceAssignments)
+        .where(
+          and(
+            eq(ceAssignments.chapterId, chapter.id),
+            eq(ceAssignments.passNumber, chapter.currentPass),
+          ),
+        )
+        .for('update');
+
+      if (passAssignments.length === 0) {
+        throw new BadRequestException(
+          'Chapter has no assignments for the active pass.',
+        );
+      }
+
+      const incomplete = passAssignments.filter(
+        (a) => a.completedCount < a.targetCount,
+      );
+      if (incomplete.length > 0) {
+        throw new BadRequestException(
+          `Cannot confirm completion; incomplete assignment(s): ${incomplete.map((a) => `${a.resourceName} (${a.completedCount}/${a.targetCount})`).join(', ')}.`,
+        );
+      }
+
+      // Idempotent retry: return existing pending/approved revision without creating a duplicate
+      const existingRevisions = await tx
+        .select()
+        .from(ceRevisions)
+        .where(eq(ceRevisions.chapterId, chapter.id));
+      const activeRevision = existingRevisions.find(
+        (r) => r.status === 'pending' || r.status === 'approved',
+      );
+      if (chapter.firstPassCompletedOn && activeRevision) {
+        return {
+          idempotent: true,
+          chapter: await this.getChapterDetailInTx(chapter.id, tx),
+          revision: activeRevision,
+          proposalId: activeRevision.proposalId,
+        };
+      }
+
+      const now = new Date();
+      await tx
+        .update(ceChapters)
+        .set({
+          firstPassCompletedOn: input.actualDate,
+          updatedAt: now,
+        })
+        .where(eq(ceChapters.id, chapter.id));
+
+      if (chapter.milestoneId) {
+        const [chapterMilestone] = await tx
+          .select()
+          .from(milestones)
+          .where(eq(milestones.id, chapter.milestoneId))
+          .limit(1);
+        if (chapterMilestone && chapterMilestone.status !== 'completed') {
+          await this.planningService.applyMilestoneProgressInTx(tx, {
+            milestoneCode: chapterMilestone.code,
+            kind: 'completion',
+            actualDate: input.actualDate,
+            unitsDelta: 0,
+            completed: true,
+            note: input.note ?? `Confirmed first pass of ${chapter.title}`,
+            clientRequestId: `ce-complete:${chapter.id}:pass:${chapter.currentPass}`,
+          });
+        }
+      }
+
+      const currentVersion = await this.planningRepo.findCurrentPlanVersion(tx);
+      if (!currentVersion) {
+        throw new NotFoundException('No active Current Plan found.');
+      }
+      const snapshot = await this.planningRepo.loadPlanSnapshot(
+        currentVersion,
+        tx,
+      );
+
+      // Interval policy: actualDate + intervalDays, snapped to earliest usable date >= target
+      const targetDate = addDays(input.actualDate, input.intervalDays);
+      const usableSlot = snapshot.capacities
+        .filter(
+          (c) =>
+            compareDates(c.date, targetDate) >= 0 &&
+            (c.purpose === 'study' || c.purpose === 'protected_revision') &&
+            Number(c.capacityUnits) >= input.revisionEstimateDays,
+        )
+        .sort((a, b) => compareDates(a.date, b.date))[0];
+      const suggestedDate = usableSlot?.date ?? targetDate;
+
+      // Resolve goalId for revision milestone (must belong to a CE goal for CE calendar filtering)
+      let revisionGoalId: string | null = null;
+      if (chapter.milestoneId) {
+        const chM = snapshot.milestones.find(
+          (m) => m.id === chapter.milestoneId,
+        );
+        revisionGoalId = chM?.goalId ?? null;
+      }
+      if (!revisionGoalId) {
+        const ceGoals = await tx
+          .select()
+          .from(goals)
+          .where(eq(goals.workspace, 'ce'))
+          .limit(1);
+        revisionGoalId = ceGoals[0]?.id ?? snapshot.goals[0]?.id ?? null;
+      }
+      if (!revisionGoalId) {
+        throw new BadRequestException(
+          'A CE goal is required before scheduling a revision milestone.',
+        );
+      }
+
+      const revCode = `${chapter.code}-REV1`;
+      let [revMilestone] = await tx
+        .select()
+        .from(milestones)
+        .where(eq(milestones.code, revCode))
+        .limit(1);
+
+      if (!revMilestone) {
+        [revMilestone] = await tx
+          .insert(milestones)
+          .values({
+            goalId: revisionGoalId,
+            code: revCode,
+            title: `Revise ${chapter.title}`,
+            kind: 'revision',
+            completionRule: 'full_estimate',
+            status: 'pending',
+          })
+          .returning();
+      }
+
+      const policyBasis = `Configurable +${input.intervalDays}d interval from actual finish ${input.actualDate}; earliest usable date ${suggestedDate}.`;
+
+      const [revision] = await tx
+        .insert(ceRevisions)
+        .values({
+          chapterId: chapter.id,
+          revisionNumber: 1,
+          suggestedDate,
+          milestoneId: revMilestone.id,
+          status: 'pending',
+          policyBasis,
+        })
+        .returning();
+
+      const factRevision = this.planningService.computeFactRevision(snapshot);
+      const [proposal] = await tx
+        .insert(scheduleProposals)
+        .values({
+          basePlanVersionId: currentVersion.id,
+          factRevision,
+          status: 'pending',
+          previewPayload: {
+            kind: 'ce_revision_suggestion',
+            chapterId: chapter.id,
+            chapterCode: chapter.code,
+            suggestedDate,
+            estimateDays: input.revisionEstimateDays,
+            policyBasis,
+          },
+          pendingAdditions: [
+            {
+              ceRevisionId: revision.id,
+              milestoneId: revMilestone.id,
+              startDate: suggestedDate,
+              dueDate: suggestedDate,
+              estimateDays: input.revisionEstimateDays,
+              allocatedDays: { [suggestedDate]: input.revisionEstimateDays },
+            },
+          ],
+        })
+        .returning();
+
+      const [updatedRevision] = await tx
+        .update(ceRevisions)
+        .set({ proposalId: proposal.id, updatedAt: now })
+        .where(eq(ceRevisions.id, revision.id))
+        .returning();
+
+      await this.planningRepo.appendChangeEvent(tx, {
+        entityType: 'ce_chapter',
+        entityId: chapter.id,
+        action: 'ce_first_pass_completed',
+        afterPayload: {
+          firstPassCompletedOn: input.actualDate,
+          suggestedRevisionDate: suggestedDate,
+          proposalId: proposal.id,
+        },
+        reason: input.note ?? null,
+      });
+
+      return {
+        idempotent: false,
+        chapter: await this.getChapterDetailInTx(chapter.id, tx),
+        revision: updatedRevision,
+        proposalId: proposal.id,
+      };
+    });
+  }
+
+  async getHomeReadModel() {
+    const [chapters, readiness] = await Promise.all([
+      this.listChapters(),
+      this.getReadinessLevels(),
+    ]);
+
+    const currentChapter =
+      chapters.find((c) => !c.firstPassCompletedOn) ?? chapters[0] ?? null;
+
+    return {
+      currentChapter: currentChapter
+        ? {
+            id: currentChapter.id,
+            code: currentChapter.code,
+            title: currentChapter.title,
+            subject: currentChapter.subject,
+            approvedDeadline: currentChapter.approvedDeadline,
+            nextAction: currentChapter.nextAction,
+            manualConfidence: currentChapter.manualConfidence,
+          }
+        : null,
+      levels: readiness.levels,
+    };
+  }
+
+  private async getChapterDetailInTx(
+    chapterId: string,
+    tx: typeof this.repo.db,
+  ) {
+    const chapter = await this.repo.findChapterById(chapterId, tx);
+    if (!chapter) {
+      throw new NotFoundException(`CE chapter "${chapterId}" not found.`);
+    }
+    const [assignments, revisions, sessionData] = await Promise.all([
+      this.repo.findAssignmentsByChapterIds([chapter.id], tx),
+      this.repo.findRevisionsByChapterIds([chapter.id], tx),
+      this.repo.findSessionsByChapterId(chapter.id, tx),
+    ]);
+    const milestoneIds = [
+      ...new Set([
+        ...(chapter.milestoneId ? [chapter.milestoneId] : []),
+        ...assignments
+          .map((a) => a.milestoneId)
+          .filter((id): id is string => Boolean(id)),
+      ]),
+    ];
+    const scheduleMap = await this.repo.findCurrentSchedulesByMilestoneIds(
+      milestoneIds,
+      tx,
+    );
+    const summary = this.formatChapterSummary(
+      chapter,
+      assignments,
+      revisions,
+      scheduleMap,
+    );
+    return {
+      ...summary,
+      assignments: assignments.map((a) => ({
+        id: a.id,
+        passNumber: a.passNumber,
+        kind: a.kind,
+        resourceName: a.resourceName,
+        targetCount: a.targetCount,
+        completedCount: a.completedCount,
+        bookmark: a.bookmark,
+        nextSequentialItem: this.computeNextSequentialItem(a),
+        flaggedItems: a.flaggedItems,
+        approvedDeadline: a.milestoneId
+          ? (scheduleMap.get(a.milestoneId)?.dueDate ?? null)
+          : null,
+      })),
+      revisions,
+      sessionCount: sessionData.sessions.length,
+    };
+  }
+
+  private hashObject(value: unknown): string {
+    return crypto
+      .createHash('sha256')
+      .update(JSON.stringify(value))
+      .digest('hex');
   }
 }
