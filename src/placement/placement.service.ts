@@ -127,7 +127,14 @@ export class PlacementService {
       .where(eq(dsaProblems.sheetId, sheet.id))
       .orderBy(asc(dsaProblems.section), asc(dsaProblems.position));
 
-    return { sheet, problems };
+    const attempts = await this.database.db
+      .select()
+      .from(dsaAttempts)
+      .where(eq(dsaAttempts.sheetId, sheet.id))
+      .orderBy(desc(dsaAttempts.actualDate), desc(dsaAttempts.createdAt))
+      .limit(50);
+
+    return { sheet, problems, attempts };
   }
 
   async logSession(input: LogDsaSessionInput) {
