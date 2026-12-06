@@ -1198,9 +1198,11 @@ export class PlanningService {
   }
 
   computeFactRevision(snapshot: PlanSnapshotData): string {
+    const scheduledIds = new Set(snapshot.schedules.map((s) => s.milestoneId));
     const canonical = {
       versionId: snapshot.version.id,
       milestones: [...snapshot.milestones]
+        .filter((m) => scheduledIds.has(m.id))
         .sort((a, b) => a.code.localeCompare(b.code))
         .map((m) => ({
           id: m.id,
