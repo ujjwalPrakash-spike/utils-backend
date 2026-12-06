@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import * as crypto from 'node:crypto';
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray } from 'drizzle-orm';
 import { DatabaseService } from '../database/database.service';
 import {
   dsaAttempts,
@@ -101,6 +101,14 @@ export class PlacementService {
         problems: insertedProblems,
       };
     });
+  }
+
+  async listSheets() {
+    const sheets = await this.database.db
+      .select()
+      .from(dsaSheets)
+      .orderBy(desc(dsaSheets.createdAt), asc(dsaSheets.code));
+    return { sheets };
   }
 
   async getSheet(sheetId: string) {

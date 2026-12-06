@@ -43,6 +43,11 @@ export class PlacementController {
     );
   }
 
+  @Get('sheets')
+  listSheets() {
+    return this.placementService.listSheets();
+  }
+
   @Get('sheets/:id')
   getSheet(@Param('id', new ParseUUIDPipe()) sheetId: string) {
     return this.placementService.getSheet(sheetId);

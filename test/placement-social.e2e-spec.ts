@@ -659,4 +659,44 @@ describe('Placement Prep and Social Life (e2e)', () => {
         .socialItems,
     ).toHaveLength(0);
   });
+
+  it('GET /placement/sheets returns [] when empty and lists sheets once created', async () => {
+    const emptyRes = await request(app.getHttpServer())
+      .get('/placement/sheets')
+      .set('Cookie', authCookie)
+      .expect(200);
+    expect((emptyRes.body as { sheets: unknown[] }).sheets).toEqual([]);
+
+    const created = (
+      await request(app.getHttpServer())
+        .post('/placement/sheets')
+        .set('Cookie', authCookie)
+        .send({
+          code: 'STRIVER-LIST-TEST',
+          title: 'Striver List Test',
+          sourceLabel: 'Test Fixture',
+          isFixture: true,
+          startDate: '2026-12-01',
+          targetDate: '2027-04-01',
+          problems: [
+            {
+              problemCode: 'DSA-01',
+              section: 'Arrays',
+              position: 1,
+              title: 'Two Sum',
+              sourceUrl: 'https://example.com/dsa-01',
+            },
+          ],
+        })
+        .expect(201)
+    ).body as { sheet: { id: string; code: string } };
+
+    const listRes = await request(app.getHttpServer())
+      .get('/placement/sheets')
+      .set('Cookie', authCookie)
+      .expect(200);
+    expect((listRes.body as { sheets: Array<{ id: string }> }).sheets).toEqual([
+      expect.objectContaining({ id: created.sheet.id, code: 'STRIVER-LIST-TEST' }),
+    ]);
+  });
 });
