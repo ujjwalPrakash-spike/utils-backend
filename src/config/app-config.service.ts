@@ -60,4 +60,21 @@ export class AppConfigService {
   get loginThrottleTtlMs(): number {
     return this.configService.get('LOGIN_THROTTLE_TTL_MS', { infer: true });
   }
+
+  get gemini() {
+    return {
+      apiKey: this.configService.get('GEMINI_API_KEY', { infer: true }),
+      cliPath: this.configService.get('GEMINI_CLI_PATH', { infer: true }),
+      model: this.configService.get('GEMINI_MODEL', { infer: true }),
+      timeoutMs: this.configService.get('GEMINI_TIMEOUT_MS', { infer: true }),
+    };
+  }
+
+  get hagenRetryBaseMs(): number {
+    return this.configService.get('HAGEN_RETRY_BASE_MS', { infer: true });
+  }
+
+  get hagenLeaseMs(): number {
+    return this.configService.get('HAGEN_LEASE_MS', { infer: true });
+  }
 }

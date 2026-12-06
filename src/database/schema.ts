@@ -836,3 +836,134 @@ export const weeklyReviews = pgTable(
 );
 
 export type WeeklyReviewRecord = typeof weeklyReviews.$inferSelect;
+
+/**
+ * Hagen LangGraph execution runs with durable state, retry scheduling, and worker lease fencing.
+ */
+export const hagenRuns = pgTable(
+  'hagen_runs',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    trigger: text('trigger').notNull(),
+    originalRequest: text('original_request').notNull(),
+    preparedRequest: jsonb('prepared_request').$type<Record<string, unknown>>(),
+    contextRefs: jsonb('context_refs').$type<Record<string, unknown>>(),
+    contextCutoff: date('context_cutoff', { mode: 'string' }).notNull(),
+    inputVersion: integer('input_version'),
+    parentRunId: uuid('parent_run_id'),
+    status: text('status').notNull().default('queued'),
+    lastStep: text('last_step'),
+    attemptCount: integer('attempt_count').notNull().default(0),
+    repairAttempts: integer('repair_attempts').notNull().default(0),
+    nextRetryAt: timestamp('next_retry_at', { withTimezone: true }),
+    errorCategory: text('error_category'),
+    sanitizedError: text('sanitized_error'),
+    leaseOwner: text('lease_owner'),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+    leaseToken: integer('lease_token').notNull().default(0),
+    model: text('model'),
+    tokenUsage: jsonb('token_usage').$type<{
+      promptTokens?: number;
+      completionTokens?: number;
+      totalTokens?: number;
+    } | null>(),
+    validatedOutput: jsonb('validated_output').$type<Record<
+      string,
+      unknown
+    > | null>(),
+    clientRequestId: text('client_request_id').unique(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      'hagen_runs_status_check',
+      sql`${table.status} IN ('queued', 'running', 'retry_wait', 'paused_credential', 'completed', 'failed', 'cancelled')`,
+    ),
+  ],
+);
+
+/**
+ * Hagen proposals storing computed options, supersession state, and approval links.
+ */
+export const hagenProposals = pgTable(
+  'hagen_proposals',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    sourceRunId: uuid('source_run_id')
+      .notNull()
+      .references(() => hagenRuns.id, { onDelete: 'cascade' }),
+    basePlanVersionId: uuid('base_plan_version_id')
+      .notNull()
+      .references(() => planVersions.id, { onDelete: 'cascade' }),
+    factRevision: text('fact_revision').notNull(),
+    scheduleProposalId: uuid('schedule_proposal_id').references(
+      () => scheduleProposals.id,
+      { onDelete: 'set null' },
+    ),
+    options: jsonb('options').$type<Array<Record<string, unknown>>>().notNull(),
+    selectedOptionId: text('selected_option_id'),
+    status: text('status').notNull().default('pending'),
+    appliedPlanVersionId: uuid('applied_plan_version_id').references(
+      () => planVersions.id,
+    ),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      'hagen_proposals_status_check',
+      sql`${table.status} IN ('pending', 'applied', 'superseded', 'stale', 'dismissed')`,
+    ),
+  ],
+);
+
+/**
+ * Hagen durable preferences and tentative observations with evidence references.
+ */
+export const hagenMemory = pgTable(
+  'hagen_memory',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    kind: text('kind').notNull(),
+    scope: text('scope').notNull(),
+    key: text('key').notNull(),
+    content: text('content').notNull(),
+    evidenceRefs: jsonb('evidence_refs')
+      .$type<Array<{ type: string; id: string; detail?: string }>>()
+      .notNull()
+      .default([]),
+    confirmationStatus: text('confirmation_status')
+      .notNull()
+      .default('tentative'),
+    lastVerifiedAt: timestamp('last_verified_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      'hagen_memory_kind_check',
+      sql`${table.kind} IN ('preference', 'observation')`,
+    ),
+    check(
+      'hagen_memory_status_check',
+      sql`${table.confirmationStatus} IN ('confirmed', 'tentative', 'retired')`,
+    ),
+  ],
+);
+
+export type HagenRunRecord = typeof hagenRuns.$inferSelect;
+export type HagenProposalRecord = typeof hagenProposals.$inferSelect;
+export type HagenMemoryRecord = typeof hagenMemory.$inferSelect;
