@@ -613,17 +613,7 @@ export class PlanningService {
         };
       }
 
-      // 2. Lock current head and proposal row
-      const currentHeadRows = await tx
-        .select()
-        .from(planVersions)
-        .where(eq(planVersions.isCurrent, true))
-        .for('update');
-      const currentHead = currentHeadRows[0];
-      if (!currentHead) {
-        throw new NotFoundException('No active Current Plan found.');
-      }
-
+      // 2. Lock proposal row and its base plan version row
       const proposalRows = await tx
         .select()
         .from(scheduleProposals)
@@ -637,6 +627,34 @@ export class PlanningService {
       if (proposal.status === 'applied') {
         throw new ConflictException(
           'Proposal has already been applied with a different idempotency key.',
+        );
+      }
+
+      // Lock the proposal's base plan version so concurrent approvals serialize cleanly
+      const baseVersionRows = await tx
+        .select()
+        .from(planVersions)
+        .where(eq(planVersions.id, proposal.basePlanVersionId))
+        .for('update');
+      const lockedBaseVersion = baseVersionRows[0];
+
+      const currentHeadRows = await tx
+        .select()
+        .from(planVersions)
+        .where(eq(planVersions.isCurrent, true))
+        .for('update');
+      const currentHead = currentHeadRows[0];
+      if (!currentHead) {
+        throw new NotFoundException('No active Current Plan found.');
+      }
+
+      if (!lockedBaseVersion || !lockedBaseVersion.isCurrent) {
+        await tx
+          .update(scheduleProposals)
+          .set({ status: 'stale' })
+          .where(eq(scheduleProposals.id, proposal.id));
+        throw new ConflictException(
+          'Proposal is stale because a newer plan version is already active. Preview again.',
         );
       }
 
