@@ -127,12 +127,16 @@ export class PlacementService {
       .where(eq(dsaProblems.sheetId, sheet.id))
       .orderBy(asc(dsaProblems.section), asc(dsaProblems.position));
 
-    const attempts = await this.database.db
-      .select()
-      .from(dsaAttempts)
-      .where(eq(dsaAttempts.sheetId, sheet.id))
-      .orderBy(desc(dsaAttempts.actualDate), desc(dsaAttempts.createdAt))
-      .limit(50);
+    const problemIds = problems.map((p) => p.id);
+    const attempts =
+      problemIds.length > 0
+        ? await this.database.db
+            .select()
+            .from(dsaAttempts)
+            .where(inArray(dsaAttempts.problemId, problemIds))
+            .orderBy(desc(dsaAttempts.actualDate), desc(dsaAttempts.recordedAt))
+            .limit(50)
+        : [];
 
     return { sheet, problems, attempts };
   }
