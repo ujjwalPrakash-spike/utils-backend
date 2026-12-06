@@ -490,4 +490,205 @@ describe('CE Prep User Journey (e2e)', () => {
     expect(assignments.find((a) => a.id === lecId)?.completedCount).toBe(3);
     expect(assignments.find((a) => a.id === wbId)?.completedCount).toBe(9);
   });
+
+  it('rejects completion at 17/25, completes an approved revision once, revalidates competing revisions, and supports older cumulative corrections', async () => {
+    // Create two chapters sharing the same 1.0 capacity on 2026-12-18
+    const ch1 = (
+      await request(app.getHttpServer())
+        .post('/ce/chapters')
+        .set('Cookie', authCookie)
+        .send({
+          subject: 'Geotechnical Engineering',
+          chapterOrder: 6,
+          code: 'CE-GEO-06',
+          title: 'Compaction',
+          syllabusScope: 'Proctor test',
+          milestoneCode: 'CE-GEO-04',
+        })
+        .expect(201)
+    ).body as { id: string };
+
+    const wb1 = (
+      await request(app.getHttpServer())
+        .post(`/ce/chapters/${ch1.id}/assignments`)
+        .set('Cookie', authCookie)
+        .send({
+          kind: 'workbook',
+          resourceName: 'Compaction Workbook',
+          targetCount: 25,
+          completedCount: 10,
+        })
+        .expect(201)
+    ).body as { id: string };
+
+    // Older session: +7 (10 -> 17), confidence 3
+    const s1 = (
+      await request(app.getHttpServer())
+        .post('/ce/sessions')
+        .set('Cookie', authCookie)
+        .send({
+          chapterId: ch1.id,
+          actualDate: '2026-12-13',
+          manualConfidence: 3,
+          clientRequestId: 'p12-s1',
+          items: [{ assignmentId: wb1.id, inputMode: 'delta', value: 7 }],
+        })
+        .expect(200)
+    ).body as { session: { id: string } };
+
+    // Confirm completion at 17/25 -> 400 Bad Request showing what remains
+    const premature = await request(app.getHttpServer())
+      .post(`/ce/chapters/${ch1.id}/complete`)
+      .set('Cookie', authCookie)
+      .send({ actualDate: '2026-12-13', intervalDays: 5 })
+      .expect(400);
+    expect((premature.body as { message: string }).message).toContain(
+      'Compaction Workbook (17/25)',
+    );
+
+    // Later session: +3 (17 -> 20), confidence 5
+    await request(app.getHttpServer())
+      .post('/ce/sessions')
+      .set('Cookie', authCookie)
+      .send({
+        chapterId: ch1.id,
+        actualDate: '2026-12-14',
+        manualConfidence: 5,
+        clientRequestId: 'p12-s2',
+        items: [{ assignmentId: wb1.id, inputMode: 'delta', value: 3 }],
+      })
+      .expect(200);
+
+    // Correct older session s1 in cumulative mode to 16 (6 instead of 7); later session (+3) & confidence (5) preserved -> 19/25, Q20
+    const corrOld = await request(app.getHttpServer())
+      .patch(`/ce/sessions/${s1.session.id}`)
+      .set('Cookie', authCookie)
+      .send({
+        clientRequestId: 'p12-corr-old',
+        items: [{ assignmentId: wb1.id, inputMode: 'cumulative', value: 16 }],
+      })
+      .expect(200);
+    const chAfterCorr = (
+      corrOld.body as {
+        chapter: {
+          manualConfidence: number;
+          assignments: Array<{
+            completedCount: number;
+            nextSequentialItem: string;
+          }>;
+        };
+      }
+    ).chapter;
+    expect(chAfterCorr.manualConfidence).toBe(5);
+    expect(chAfterCorr.assignments[0].completedCount).toBe(19);
+    expect(chAfterCorr.assignments[0].nextSequentialItem).toBe('Q20');
+
+    // Finish ch1 and propose 1.0-day revision on 2026-12-18
+    await request(app.getHttpServer())
+      .post('/ce/sessions')
+      .set('Cookie', authCookie)
+      .send({
+        chapterId: ch1.id,
+        actualDate: '2026-12-15',
+        clientRequestId: 'p12-s3',
+        items: [{ assignmentId: wb1.id, inputMode: 'delta', value: 6 }],
+      })
+      .expect(200);
+
+    const comp1 = (
+      await request(app.getHttpServer())
+        .post(`/ce/chapters/${ch1.id}/complete`)
+        .set('Cookie', authCookie)
+        .send({
+          actualDate: '2026-12-15',
+          intervalDays: 3,
+          revisionEstimateDays: 1,
+        })
+        .expect(200)
+    ).body as { proposalId: string; revision: { id: string } };
+
+    // Create ch2, complete it on 2026-12-15, and propose competing 1.0-day revision on 2026-12-18
+    const ch2 = (
+      await request(app.getHttpServer())
+        .post('/ce/chapters')
+        .set('Cookie', authCookie)
+        .send({
+          subject: 'Geotechnical Engineering',
+          chapterOrder: 7,
+          code: 'CE-GEO-07',
+          title: 'Seepage',
+          syllabusScope: 'Flow nets',
+        })
+        .expect(201)
+    ).body as { id: string };
+    const wb2 = (
+      await request(app.getHttpServer())
+        .post(`/ce/chapters/${ch2.id}/assignments`)
+        .set('Cookie', authCookie)
+        .send({
+          kind: 'workbook',
+          resourceName: 'Seepage WB',
+          targetCount: 5,
+          completedCount: 5,
+        })
+        .expect(201)
+    ).body as { id: string };
+    void wb2;
+
+    const comp2 = (
+      await request(app.getHttpServer())
+        .post(`/ce/chapters/${ch2.id}/complete`)
+        .set('Cookie', authCookie)
+        .send({
+          actualDate: '2026-12-15',
+          intervalDays: 3,
+          revisionEstimateDays: 1,
+        })
+        .expect(200)
+    ).body as { proposalId: string };
+
+    // Approve comp1 -> consumes all 1.0 capacity on 2026-12-18
+    await request(app.getHttpServer())
+      .post(`/plans/proposals/${comp1.proposalId}/approve`)
+      .set('Cookie', authCookie)
+      .send({ idempotencyKey: 'p12-app-1' })
+      .expect(200);
+
+    // Competing comp2 must fail with 409 because 2026-12-18 is now full
+    await request(app.getHttpServer())
+      .post(`/plans/proposals/${comp2.proposalId}/approve`)
+      .set('Cookie', authCookie)
+      .send({ idempotencyKey: 'p12-app-2' })
+      .expect(409);
+
+    // Complete approved revision 1 -> advances first_revision readiness once
+    await request(app.getHttpServer())
+      .post(`/ce/revisions/${comp1.revision.id}/complete`)
+      .set('Cookie', authCookie)
+      .send({ actualDate: '2026-12-18' })
+      .expect(200);
+
+    const revRetry = await request(app.getHttpServer())
+      .post(`/ce/revisions/${comp1.revision.id}/complete`)
+      .set('Cookie', authCookie)
+      .send({ actualDate: '2026-12-18' })
+      .expect(200);
+    expect((revRetry.body as { idempotent: boolean }).idempotent).toBe(true);
+
+    const readiness = await request(app.getHttpServer())
+      .get('/ce/readiness')
+      .set('Cookie', authCookie)
+      .expect(200);
+    const firstRev = (
+      readiness.body as {
+        levels: Array<{
+          level: string;
+          status: string;
+          progressPercent: number;
+        }>;
+      }
+    ).levels.find((l) => l.level === 'first_revision')!;
+    expect(firstRev.status).toBe('in_progress');
+    expect(firstRev.progressPercent).toBe(50);
+  });
 });

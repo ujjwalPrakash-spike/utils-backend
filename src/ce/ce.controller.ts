@@ -13,6 +13,7 @@ import {
 } from '@nestjs/common';
 import { z } from 'zod';
 import {
+  completeRevisionSchema,
   confirmChapterCompletionSchema,
   correctCeSessionSchema,
   createAssignmentSchema,
@@ -121,6 +122,18 @@ export class CeController {
     return this.ceService.confirmFirstPassCompletion(
       chapterId,
       parseOrThrow(confirmChapterCompletionSchema, body),
+    );
+  }
+
+  @Post('revisions/:id/complete')
+  @HttpCode(HttpStatus.OK)
+  completeRevision(
+    @Param('id', new ParseUUIDPipe()) revisionId: string,
+    @Body() body: unknown,
+  ) {
+    return this.ceService.completeRevision(
+      revisionId,
+      parseOrThrow(completeRevisionSchema, body),
     );
   }
 }

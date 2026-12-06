@@ -117,3 +117,10 @@ export const confirmChapterCompletionSchema = z.object({
 export type ConfirmChapterCompletionInput = z.infer<
   typeof confirmChapterCompletionSchema
 >;
+
+export const completeRevisionSchema = z.object({
+  actualDate: localDateSchema,
+  note: z.string().max(500).optional(),
+});
+
+export type CompleteRevisionInput = z.infer<typeof completeRevisionSchema>;

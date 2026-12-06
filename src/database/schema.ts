@@ -571,6 +571,7 @@ export const ceRevisions = pgTable(
     revisionNumber: integer('revision_number').notNull().default(1),
     suggestedDate: date('suggested_date', { mode: 'string' }).notNull(),
     approvedDate: date('approved_date', { mode: 'string' }),
+    completedOn: date('completed_on', { mode: 'string' }),
     milestoneId: uuid('milestone_id').references(() => milestones.id, {
       onDelete: 'set null',
     }),
@@ -589,7 +590,7 @@ export const ceRevisions = pgTable(
   (table) => [
     check(
       'ce_revisions_status_check',
-      sql`${table.status} IN ('pending', 'approved', 'undermined', 'dismissed')`,
+      sql`${table.status} IN ('pending', 'approved', 'completed', 'undermined', 'dismissed')`,
     ),
     uniqueIndex('ce_revisions_one_pending_per_chapter_idx')
       .on(table.chapterId)

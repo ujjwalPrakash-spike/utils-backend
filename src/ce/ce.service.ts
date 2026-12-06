@@ -25,6 +25,7 @@ import { PlanningRepository } from '../planning/planning.repository';
 import { PlanningService } from '../planning/planning.service';
 import { CeRepository } from './ce.repository';
 import type {
+  CompleteRevisionInput,
   ConfirmChapterCompletionInput,
   CorrectCeSessionInput,
   CreateAssignmentInput,
@@ -33,6 +34,7 @@ import type {
   RecordAssessmentInput,
   UpdateAssignmentInput,
 } from './ce.schemas';
+import { toHalfUnits } from '../planning/date-utils';
 
 export interface ReadinessLevelStatus {
   level:
@@ -358,8 +360,8 @@ export class CeService {
             ),
           };
 
-    const chaptersWithApprovedRevision = new Set(
-      revisions.filter((r) => r.status === 'approved').map((r) => r.chapterId),
+    const chaptersWithCompletedRevision = new Set(
+      revisions.filter((r) => r.status === 'completed').map((r) => r.chapterId),
     ).size;
 
     const firstRevisionLevel: ReadinessLevelStatus =
@@ -375,17 +377,17 @@ export class CeService {
             level: 'first_revision',
             label: 'First Revision',
             status:
-              chaptersWithApprovedRevision === totalChapters
+              chaptersWithCompletedRevision === totalChapters
                 ? 'complete'
-                : chaptersWithApprovedRevision > 0
+                : chaptersWithCompletedRevision > 0
                   ? 'in_progress'
                   : 'insufficient_evidence',
             basis:
-              chaptersWithApprovedRevision > 0
-                ? `${chaptersWithApprovedRevision}/${totalChapters} chapter(s) have an approved revision.`
-                : 'insufficient evidence: no approved first revision yet.',
+              chaptersWithCompletedRevision > 0
+                ? `${chaptersWithCompletedRevision}/${totalChapters} chapter(s) completed first revision.`
+                : 'insufficient evidence: no completed first revision yet.',
             progressPercent: Math.round(
-              (chaptersWithApprovedRevision / totalChapters) * 100,
+              (chaptersWithCompletedRevision / totalChapters) * 100,
             ),
           };
 
@@ -760,11 +762,41 @@ export class CeService {
           );
         }
 
-        const newDelta =
-          corr.inputMode === 'delta'
-            ? corr.value
-            : corr.value -
-              (assignment.completedCount - existingItem.quantityDelta);
+        let newDelta: number;
+        if (corr.inputMode === 'delta') {
+          newDelta = corr.value;
+        } else {
+          // Sum only sessions strictly earlier than the corrected session
+          const priorItems = await tx
+            .select({
+              quantityDelta: ceSessionItems.quantityDelta,
+              actualDate: ceSessions.actualDate,
+              recordedAt: ceSessions.recordedAt,
+              sessionId: ceSessions.id,
+            })
+            .from(ceSessionItems)
+            .innerJoin(ceSessions, eq(ceSessionItems.sessionId, ceSessions.id))
+            .where(eq(ceSessionItems.assignmentId, assignment.id));
+
+          const totalLoggedAcrossAllSessions = priorItems.reduce(
+            (sum, p) => sum + p.quantityDelta,
+            0,
+          );
+          const initialBaseline =
+            assignment.completedCount - totalLoggedAcrossAllSessions;
+
+          const priorSessionSum = priorItems
+            .filter(
+              (p) =>
+                p.sessionId !== session.id &&
+                (compareDates(p.actualDate, session.actualDate) < 0 ||
+                  (p.actualDate === session.actualDate &&
+                    p.recordedAt.getTime() < session.recordedAt.getTime())),
+            )
+            .reduce((sum, p) => sum + p.quantityDelta, 0);
+
+          newDelta = corr.value - (initialBaseline + priorSessionSum);
+        }
 
         if (newDelta < 0) {
           throw new BadRequestException(
@@ -972,14 +1004,17 @@ export class CeService {
         tx,
       );
 
-      // Interval policy: actualDate + intervalDays, snapped to earliest usable date >= target
+      // Interval policy: actualDate + intervalDays, snapped to earliest usable date with remaining capacity >= revisionEstimateDays
       const targetDate = addDays(input.actualDate, input.intervalDays);
+      const remainingMap =
+        this.planningService.getRemainingCapacityHalfUnitsMap(snapshot);
+      const neededHalf = toHalfUnits(input.revisionEstimateDays);
       const usableSlot = snapshot.capacities
         .filter(
           (c) =>
             compareDates(c.date, targetDate) >= 0 &&
             (c.purpose === 'study' || c.purpose === 'protected_revision') &&
-            Number(c.capacityUnits) >= input.revisionEstimateDays,
+            (remainingMap.get(c.date) ?? 0) >= neededHalf,
         )
         .sort((a, b) => compareDates(a.date, b.date))[0];
       const suggestedDate = usableSlot?.date ?? targetDate;
@@ -1092,6 +1127,77 @@ export class CeService {
         chapter: await this.getChapterDetailInTx(chapter.id, tx),
         revision: updatedRevision,
         proposalId: proposal.id,
+      };
+    });
+  }
+
+  async completeRevision(revisionId: string, input: CompleteRevisionInput) {
+    return this.repo.db.transaction(async (tx) => {
+      const [revision] = await tx
+        .select()
+        .from(ceRevisions)
+        .where(eq(ceRevisions.id, revisionId))
+        .for('update');
+      if (!revision) {
+        throw new NotFoundException(`CE revision "${revisionId}" not found.`);
+      }
+
+      if (revision.status === 'completed') {
+        return {
+          idempotent: true,
+          revision,
+        };
+      }
+
+      if (revision.status !== 'approved') {
+        throw new BadRequestException(
+          `Only an approved revision can be completed (current status: "${revision.status}").`,
+        );
+      }
+
+      const [updated] = await tx
+        .update(ceRevisions)
+        .set({
+          status: 'completed',
+          completedOn: input.actualDate,
+          updatedAt: new Date(),
+        })
+        .where(eq(ceRevisions.id, revision.id))
+        .returning();
+
+      if (revision.milestoneId) {
+        const [revMilestone] = await tx
+          .select()
+          .from(milestones)
+          .where(eq(milestones.id, revision.milestoneId))
+          .limit(1);
+        if (revMilestone && revMilestone.status !== 'completed') {
+          await this.planningService.applyMilestoneProgressInTx(tx, {
+            milestoneCode: revMilestone.code,
+            kind: 'completion',
+            actualDate: input.actualDate,
+            unitsDelta: 0,
+            completed: true,
+            note: input.note ?? 'Completed scheduled CE revision',
+            clientRequestId: `ce-rev-complete:${revision.id}`,
+          });
+        }
+      }
+
+      await this.planningRepo.appendChangeEvent(tx, {
+        entityType: 'ce_revision',
+        entityId: revision.id,
+        action: 'ce_revision_completed',
+        afterPayload: {
+          chapterId: revision.chapterId,
+          completedOn: input.actualDate,
+        },
+        reason: input.note ?? null,
+      });
+
+      return {
+        idempotent: false,
+        revision: updated,
       };
     });
   }

@@ -948,6 +948,31 @@ export class PlanningService {
         });
       }
 
+      // 4b. Revalidate pendingAdditions against remaining capacity on the current schedule
+      const additions = proposal.pendingAdditions ?? [];
+      if (additions.length > 0) {
+        const remainingMap = this.getRemainingCapacityHalfUnitsMap(
+          snapshot,
+          output.milestones,
+        );
+        for (const add of additions) {
+          for (const [date, units] of Object.entries(add.allocatedDays)) {
+            const neededHalf = toHalfUnits(units);
+            const availHalf = remainingMap.get(date) ?? 0;
+            if (availHalf < neededHalf) {
+              await tx
+                .update(scheduleProposals)
+                .set({ status: 'stale' })
+                .where(eq(scheduleProposals.id, proposal.id));
+              throw new ConflictException(
+                `Insufficient remaining capacity on ${date} for revision; revalidate proposal.`,
+              );
+            }
+            remainingMap.set(date, availHalf - neededHalf);
+          }
+        }
+      }
+
       // 5. Flip current head and insert new approved snapshot
       await tx
         .update(planVersions)
@@ -990,7 +1015,6 @@ export class PlanningService {
           };
         });
 
-      const additions = proposal.pendingAdditions ?? [];
       for (const add of additions) {
         newScheduleRows.push({
           planVersionId: newVersion.id,
@@ -1195,6 +1219,33 @@ export class PlanningService {
         purpose: c.purpose as DayPurpose,
       })),
     };
+  }
+
+  getRemainingCapacityHalfUnitsMap(
+    snapshot: PlanSnapshotData,
+    scheduledOverride?: Array<{ allocatedDays: Record<string, number> }>,
+  ): Map<string, number> {
+    const remaining = new Map<string, number>();
+    for (const c of snapshot.capacities) {
+      const usable =
+        c.purpose === 'study' || c.purpose === 'protected_revision'
+          ? toHalfUnits(Number(c.capacityUnits))
+          : 0;
+      remaining.set(c.date, usable);
+    }
+
+    const allocations = scheduledOverride ?? snapshot.schedules;
+    for (const item of allocations) {
+      for (const [date, units] of Object.entries(item.allocatedDays ?? {})) {
+        if (units > 0 && remaining.has(date)) {
+          remaining.set(
+            date,
+            Math.max(0, remaining.get(date)! - toHalfUnits(units)),
+          );
+        }
+      }
+    }
+    return remaining;
   }
 
   computeFactRevision(snapshot: PlanSnapshotData): string {
