@@ -11,9 +11,11 @@ import {
   milestoneDependencies,
   milestones,
   milestoneSchedule,
+  people,
   planVersions,
   progressEntries,
   scheduleProposals,
+  socialPlans,
   type DayCapacityRecord,
   type GoalRecord,
   type MilestoneDependencyRecord,
@@ -173,6 +175,31 @@ export class PlanningRepository {
       : milestoneRows;
 
     return { capacities, schedules, milestones: filteredMilestones };
+  }
+
+  async loadSocialCalendarItems(
+    from: string,
+    to: string,
+    tx: DrizzleDatabase = this.database.db,
+  ) {
+    return tx
+      .select({
+        planId: socialPlans.id,
+        personId: socialPlans.personId,
+        personName: people.name,
+        kind: socialPlans.kind,
+        scheduledDate: socialPlans.scheduledDate,
+        description: socialPlans.description,
+      })
+      .from(socialPlans)
+      .innerJoin(people, eq(socialPlans.personId, people.id))
+      .where(
+        and(
+          eq(socialPlans.state, 'open'),
+          gte(socialPlans.scheduledDate, from),
+          lte(socialPlans.scheduledDate, to),
+        ),
+      );
   }
 
   async appendChangeEvent(

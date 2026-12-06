@@ -7,6 +7,7 @@ import { AppService } from './app.service';
 import { AuthModule } from './auth/auth.module';
 import { CeModule } from './ce/ce.module';
 import { PlacementModule } from './placement/placement.module';
+import { SocialModule } from './social/social.module';
 import { AuthGuard } from './auth/guards/auth.guard';
 import { CsrfMiddleware } from './auth/middleware/csrf.middleware';
 import { AppConfigService } from './config/app-config.service';
@@ -34,6 +35,7 @@ import { PlanningModule } from './planning/planning.module';
     PlanningModule,
     CeModule,
     PlacementModule,
+    SocialModule,
   ],
   controllers: [AppController],
   providers: [

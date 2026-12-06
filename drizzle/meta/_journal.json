@@ -43,6 +43,13 @@
       "when": 1796582116843,
       "tag": "0005_first_mentor",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796582248909,
+      "tag": "0006_panoramic_shaman",
+      "breakpoints": true
     }
   ]
 }

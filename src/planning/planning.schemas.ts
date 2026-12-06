@@ -129,6 +129,10 @@ export const calendarQuerySchema = z.object({
   from: localDateSchema,
   to: localDateSchema,
   workspace: z.enum(['ce', 'placement', 'social']).optional(),
+  privacy: z
+    .enum(['true', 'false'])
+    .optional()
+    .transform((v) => v === 'true'),
 });
 
 export type CalendarQueryInput = z.infer<typeof calendarQuerySchema>;

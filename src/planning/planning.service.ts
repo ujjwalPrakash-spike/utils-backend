@@ -1111,16 +1111,46 @@ export class PlanningService {
       throw new NotFoundException('No active Current Plan found.');
     }
 
-    const {
-      capacities,
-      schedules,
-      milestones: milestoneRows,
-    } = await this.repo.loadCalendarRange(
-      currentVersion.id,
-      query.from,
-      query.to,
-      query.workspace,
-    );
+    const [
+      { capacities, schedules, milestones: milestoneRows },
+      rawSocialItems,
+    ] = await Promise.all([
+      this.repo.loadCalendarRange(
+        currentVersion.id,
+        query.from,
+        query.to,
+        query.workspace,
+      ),
+      !query.workspace || query.workspace === 'social'
+        ? this.repo.loadSocialCalendarItems(query.from, query.to)
+        : Promise.resolve([]),
+    ]);
+
+    const socialByDate = new Map<
+      string,
+      Array<{
+        planId: string;
+        personId: string;
+        personName: string;
+        kind: string;
+        label: string;
+        description: string;
+      }>
+    >();
+    for (const s of rawSocialItems) {
+      if (s.kind !== 'confirmed' && s.kind !== 'promise') continue;
+      if (!s.scheduledDate) continue;
+      const list = socialByDate.get(s.scheduledDate) ?? [];
+      list.push({
+        planId: s.planId,
+        personId: s.personId,
+        personName: query.privacy ? 'Private Contact' : s.personName,
+        kind: s.kind,
+        label: s.kind === 'promise' ? 'Follow-up due' : 'Confirmed plan',
+        description: query.privacy ? '[Redacted]' : s.description,
+      });
+      socialByDate.set(s.scheduledDate, list);
+    }
 
     const milestoneById = new Map(milestoneRows.map((m) => [m.id, m]));
 
@@ -1163,6 +1193,7 @@ export class PlanningService {
             ? 0
             : Math.max(0, fromHalfUnits(totalHalf - usedHalf)),
         items,
+        socialItems: socialByDate.get(cap.date) ?? [],
       };
     });
 

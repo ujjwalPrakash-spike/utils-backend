@@ -712,3 +712,92 @@ export type DsaSheetRecord = typeof dsaSheets.$inferSelect;
 export type DsaProblemRecord = typeof dsaProblems.$inferSelect;
 export type DsaSessionRecord = typeof dsaSessions.$inferSelect;
 export type DsaAttemptRecord = typeof dsaAttempts.$inferSelect;
+
+/**
+ * Social Life: people (name is sufficient to start; stage & rating are manual).
+ */
+export const people = pgTable(
+  'people',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    name: text('name').notNull(),
+    stage: text('stage'),
+    rating: integer('rating'),
+    pinnedToHome: boolean('pinned_to_home').notNull().default(false),
+    archivedAt: timestamp('archived_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('people_single_home_pin_idx')
+      .on(table.pinnedToHome)
+      .where(sql`${table.pinnedToHome} = true`),
+    check(
+      'people_rating_check',
+      sql`${table.rating} IS NULL OR (${table.rating} >= 1 AND ${table.rating} <= 5)`,
+    ),
+  ],
+);
+
+/**
+ * Dated journal entries & private reflections per person.
+ */
+export const socialEntries = pgTable('social_entries', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  personId: uuid('person_id')
+    .notNull()
+    .references(() => people.id, { onDelete: 'cascade' }),
+  actualDate: date('actual_date', { mode: 'string' }).notNull(),
+  recordedAt: timestamp('recorded_at', { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  experience: text('experience').notNull(),
+  privateReflection: text('private_reflection'),
+  clientRequestId: text('client_request_id').unique(),
+  inputHash: text('input_hash'),
+});
+
+/**
+ * Social ideas, promises (follow-ups), waiting_reply, tentative outings, and confirmed plans.
+ */
+export const socialPlans = pgTable(
+  'social_plans',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    personId: uuid('person_id')
+      .notNull()
+      .references(() => people.id, { onDelete: 'cascade' }),
+    sourceEntryId: uuid('source_entry_id').references(() => socialEntries.id, {
+      onDelete: 'set null',
+    }),
+    kind: text('kind').notNull(),
+    state: text('state').notNull().default('open'),
+    scheduledDate: date('scheduled_date', { mode: 'string' }),
+    description: text('description').notNull(),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      'social_plans_kind_check',
+      sql`${table.kind} IN ('idea', 'promise', 'waiting_reply', 'tentative', 'confirmed')`,
+    ),
+    check(
+      'social_plans_state_check',
+      sql`${table.state} IN ('open', 'completed', 'cancelled')`,
+    ),
+  ],
+);
+
+export type PersonRecord = typeof people.$inferSelect;
+export type SocialEntryRecord = typeof socialEntries.$inferSelect;
+export type SocialPlanRecord = typeof socialPlans.$inferSelect;
