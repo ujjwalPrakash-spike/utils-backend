@@ -557,4 +557,106 @@ describe('Placement Prep and Social Life (e2e)', () => {
         .entries[0].experience,
     ).toBe('Sent the book');
   });
+
+  it('excludes future attempts from asOfDate, ignores pre-window re-solves in recent pace, reports no_recent_solves when window is empty, and filters social items out of workspace=ce', async () => {
+    const sheetRes = await request(app.getHttpServer())
+      .post('/placement/sheets')
+      .set('Cookie', authCookie)
+      .send({
+        code: 'striver-p16',
+        title: 'Striver P16',
+        isFixture: true,
+        startDate: '2026-11-01',
+        targetDate: '2027-03-01',
+        problems: Array.from({ length: 5 }, (_, idx) => ({
+          problemCode: `P16-${idx + 1}`,
+          section: 'Arrays',
+          position: idx + 1,
+          title: `P16 ${idx + 1}`,
+          sourceUrl: `https://example.com/p16/${idx + 1}`,
+        })),
+      })
+      .expect(201);
+    const sheetId = (sheetRes.body as { sheet: { id: string } }).sheet.id;
+
+    // Historical solve on Nov 10 (before 28-day window for asOf=2026-12-20)
+    await request(app.getHttpServer())
+      .post('/placement/sessions')
+      .set('Cookie', authCookie)
+      .send({
+        sheetId,
+        actualDate: '2026-11-10',
+        clientRequestId: 'p16-hist',
+        attempts: [{ problemCode: 'P16-1', outcome: 'solved_independently' }],
+      })
+      .expect(200);
+
+    // Re-solve P16-1 inside the window (Dec 10) + future solve on Dec 25
+    await request(app.getHttpServer())
+      .post('/placement/sessions')
+      .set('Cookie', authCookie)
+      .send({
+        sheetId,
+        actualDate: '2026-12-10',
+        clientRequestId: 'p16-resovle',
+        attempts: [
+          {
+            problemCode: 'P16-1',
+            outcome: 'solved_independently',
+            isRevisit: true,
+          },
+        ],
+      })
+      .expect(200);
+
+    await request(app.getHttpServer())
+      .post('/placement/sessions')
+      .set('Cookie', authCookie)
+      .send({
+        sheetId,
+        actualDate: '2026-12-25',
+        clientRequestId: 'p16-future',
+        attempts: [{ problemCode: 'P16-2', outcome: 'solved_independently' }],
+      })
+      .expect(200);
+
+    const summary = await request(app.getHttpServer())
+      .get(`/placement/summary?sheetId=${sheetId}&asOf=2026-12-20`)
+      .set('Cookie', authCookie)
+      .expect(200);
+    expect(summary.body).toMatchObject({
+      uniqueSolvedCount: 1,
+      recentPacePerWeek: 0,
+      estimatedFinishDate: null,
+      forecastStatus: 'no_recent_solves',
+    });
+
+    // Confirmed social plan appears on overall calendar, excluded from workspace=ce
+    const rhea = (
+      await request(app.getHttpServer())
+        .post('/social/people')
+        .set('Cookie', authCookie)
+        .send({ name: 'Rhea' })
+        .expect(201)
+    ).body as { id: string };
+    await request(app.getHttpServer())
+      .post('/social/plans')
+      .set('Cookie', authCookie)
+      .send({
+        personId: rhea.id,
+        kind: 'confirmed',
+        scheduledDate: '2026-12-13',
+        description: 'Coffee',
+      })
+      .expect(201);
+
+    const ceCal = await request(app.getHttpServer())
+      .get('/calendar?from=2026-12-13&to=2026-12-13&workspace=ce&privacy=true')
+      .set('Cookie', authCookie)
+      .expect(200);
+    expect(
+      (ceCal.body as { days: Array<{ socialItems: unknown[] }> }).days[0]
+        .socialItems,
+    ).toHaveLength(0);
+  });
 });

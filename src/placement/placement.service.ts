@@ -141,7 +141,11 @@ export class PlacementService {
           .select()
           .from(dsaAttempts)
           .where(eq(dsaAttempts.sessionId, existing.id));
-        const summary = await this.computeSummaryInTx(tx, existing.sheetId);
+        const summary = await this.computeSummaryInTx(
+          tx,
+          existing.sheetId,
+          maxDate(todayInKolkata(), existing.actualDate),
+        );
         return {
           idempotent: true,
           session: existing,
@@ -226,7 +230,11 @@ export class PlacementService {
         reason: input.note ?? null,
       });
 
-      const summary = await this.computeSummaryInTx(tx, sheet.id);
+      const summary = await this.computeSummaryInTx(
+        tx,
+        sheet.id,
+        maxDate(todayInKolkata(), input.actualDate),
+      );
       return {
         idempotent: false,
         session,
@@ -280,7 +288,11 @@ export class PlacementService {
         reason: input.note ?? null,
       });
 
-      const summary = await this.computeSummaryInTx(tx, problem.sheetId);
+      const summary = await this.computeSummaryInTx(
+        tx,
+        problem.sheetId,
+        maxDate(todayInKolkata(), updated.actualDate),
+      );
       return { attempt: updated, summary };
     });
   }
@@ -364,7 +376,15 @@ export class PlacementService {
         importedCount++;
       }
 
-      const summary = await this.computeSummaryInTx(tx, sheet.id);
+      const latestImportDate = input.items.reduce(
+        (acc, item) => maxDate(acc, item.actualDate),
+        todayInKolkata(),
+      );
+      const summary = await this.computeSummaryInTx(
+        tx,
+        sheet.id,
+        latestImportDate,
+      );
       return {
         importedCount,
         deduplicatedCount,
@@ -403,18 +423,24 @@ export class PlacementService {
       .orderBy(asc(dsaProblems.section), asc(dsaProblems.position));
 
     const problemIds = problems.map((p) => p.id);
-    const attempts =
+    const allAttempts =
       problemIds.length > 0
         ? await tx
             .select()
             .from(dsaAttempts)
             .where(inArray(dsaAttempts.problemId, problemIds))
         : [];
+    const attempts = allAttempts.filter(
+      (a) => compareDates(a.actualDate, asOfDate) <= 0,
+    );
 
-    const sessions = await tx
+    const allSessions = await tx
       .select()
       .from(dsaSessions)
       .where(eq(dsaSessions.sheetId, sheet.id));
+    const sessions = allSessions.filter(
+      (s) => compareDates(s.actualDate, asOfDate) <= 0,
+    );
 
     // Measure 1: unique problems solved (with help or independently)
     const firstSolveDateByProblem = new Map<string, string>();
@@ -527,6 +553,14 @@ export class PlacementService {
           m.status !== 'dropped',
       ) ?? null;
 
+    let forecastStatus:
+      'projected' | 'no_recent_solves' | 'insufficient_history' =
+      'insufficient_history';
+    if (hasSufficientHistory) {
+      forecastStatus =
+        windowUniqueSolves > 0 ? 'projected' : 'no_recent_solves';
+    }
+
     return {
       sheetId: sheet.id,
       code: sheet.code,
@@ -556,9 +590,7 @@ export class PlacementService {
       requiredPacePerWeek,
       estimatedWeeksToFinish,
       estimatedFinishDate,
-      forecastStatus: hasSufficientHistory
-        ? 'projected'
-        : 'insufficient_history',
+      forecastStatus,
       nextCompanionMilestone: companionMilestone
         ? {
             id: companionMilestone.id,
