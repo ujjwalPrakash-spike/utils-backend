@@ -64,7 +64,6 @@ export class AppConfigService {
   get gemini() {
     return {
       apiKey: this.configService.get('GEMINI_API_KEY', { infer: true }),
-      cliPath: this.configService.get('GEMINI_CLI_PATH', { infer: true }),
       model: this.configService.get('GEMINI_MODEL', { infer: true }),
       timeoutMs: this.configService.get('GEMINI_TIMEOUT_MS', { infer: true }),
     };

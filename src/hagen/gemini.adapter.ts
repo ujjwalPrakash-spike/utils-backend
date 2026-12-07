@@ -1,6 +1,5 @@
+import { GoogleGenAI } from '@google/genai';
 import { Injectable } from '@nestjs/common';
-import { spawn } from 'node:child_process';
-import * as os from 'node:os';
 import { z } from 'zod';
 import { AppConfigService } from '../config/app-config.service';
 
@@ -15,7 +14,10 @@ export const geminiOutputSchema = z.object({
 export type GeminiStructuredOutput = z.infer<typeof geminiOutputSchema>;
 
 export type GeminiErrorCategory =
-  'transient' | 'rate_limit' | 'credential' | 'malformed_output';
+  | 'transient'
+  | 'rate_limit'
+  | 'credential'
+  | 'malformed_output';
 
 export class GeminiAdapterError extends Error {
   constructor(
@@ -35,34 +37,82 @@ export interface GeminiGenerateRequest {
   repairFeedback?: string;
 }
 
+export interface GeminiTokenUsage {
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+}
+
 export interface GeminiGenerateResponse {
   model: string;
   output: GeminiStructuredOutput;
-  tokenUsage: {
-    promptTokens?: number;
-    completionTokens?: number;
-    totalTokens?: number;
-  } | null;
+  tokenUsage: GeminiTokenUsage | null;
+}
+
+export interface GeminiJsonRequest<T> {
+  systemInstruction: string;
+  userPrompt: string;
+  context: Record<string, unknown>;
+  schema: z.ZodType<T>;
+  repairFeedback?: string;
+}
+
+export interface GeminiJsonResponse<T> {
+  model: string;
+  output: T;
+  tokenUsage: GeminiTokenUsage | null;
 }
 
 export interface GeminiAdapter {
   generateStructured(
     req: GeminiGenerateRequest,
   ): Promise<GeminiGenerateResponse>;
+  generateJson?<T>(
+    req: GeminiJsonRequest<T>,
+  ): Promise<GeminiJsonResponse<T>>;
+}
+
+function stripJsonFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
+function parseRetryAfterMs(err: unknown): number | undefined {
+  const msg = err instanceof Error ? err.message : String(err);
+  const secMatch = /retry(?:Delay|_after| in)?[^\d]*(\d+(?:\.\d+)?)\s*s/i.exec(
+    msg,
+  );
+  if (secMatch) {
+    return Math.max(1000, Math.ceil(Number(secMatch[1]) * 1000));
+  }
+  return undefined;
 }
 
 /**
- * Invokes the local Gemini CLI as an isolated subprocess with stdin input,
- * timeout enforcement, tool execution disabled, and strict JSON validation.
+ * Invokes Google's official @google/genai SDK server-side with timeout
+ * enforcement, structured JSON validation, and sanitized error classification.
  */
 @Injectable()
-export class TerminalGeminiAdapter implements GeminiAdapter {
+export class SdkGeminiAdapter implements GeminiAdapter {
   constructor(private readonly config: AppConfigService) {}
 
   async generateStructured(
     req: GeminiGenerateRequest,
   ): Promise<GeminiGenerateResponse> {
-    const { apiKey, cliPath, model, timeoutMs } = this.config.gemini;
+    return this.generateJson({
+      systemInstruction: req.systemInstruction,
+      userPrompt: req.userPrompt,
+      context: req.context,
+      schema: geminiOutputSchema,
+      repairFeedback: req.repairFeedback,
+    });
+  }
+
+  async generateJson<T>(
+    req: GeminiJsonRequest<T>,
+  ): Promise<GeminiJsonResponse<T>> {
+    const { apiKey, model, timeoutMs } = this.config.gemini;
     if (!apiKey) {
       throw new GeminiAdapterError(
         'credential',
@@ -70,32 +120,105 @@ export class TerminalGeminiAdapter implements GeminiAdapter {
       );
     }
 
-    const payload = JSON.stringify({
-      systemInstruction: req.systemInstruction,
+    const ai = new GoogleGenAI({ apiKey });
+    const promptPayload = JSON.stringify({
       userPrompt: req.userPrompt,
       context: req.context,
       ...(req.repairFeedback ? { repairFeedback: req.repairFeedback } : {}),
     });
 
-    const stdout = await this.execCli(
-      cliPath,
-      model,
-      apiKey,
-      payload,
-      timeoutMs,
-    );
+    let rawText = '';
+    let resolvedModel = model;
+    let tokenUsage: GeminiTokenUsage | null = null;
 
-    let parsedJson: unknown;
     try {
-      parsedJson = JSON.parse(stdout);
-    } catch {
+      const response = await Promise.race([
+        ai.models.generateContent({
+          model,
+          contents: promptPayload,
+          config: {
+            systemInstruction: req.systemInstruction,
+            responseMimeType: 'application/json',
+            temperature: 0.2,
+          },
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () =>
+              reject(
+                new GeminiAdapterError(
+                  'transient',
+                  `Gemini SDK request timed out after ${timeoutMs}ms.`,
+                ),
+              ),
+            timeoutMs,
+          ),
+        ),
+      ]);
+
+      rawText = response.text ?? '';
+      if (response.modelVersion) {
+        resolvedModel = response.modelVersion;
+      }
+      if (response.usageMetadata) {
+        tokenUsage = {
+          promptTokens: response.usageMetadata.promptTokenCount,
+          completionTokens: response.usageMetadata.candidatesTokenCount,
+          totalTokens: response.usageMetadata.totalTokenCount,
+        };
+      }
+    } catch (err) {
+      if (err instanceof GeminiAdapterError) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      const lower = msg.toLowerCase();
+      if (
+        lower.includes('401') ||
+        lower.includes('403') ||
+        lower.includes('404') ||
+        lower.includes('no longer available') ||
+        lower.includes('api key') ||
+        lower.includes('api_key_invalid') ||
+        lower.includes('permission_denied') ||
+        lower.includes('unauthenticated')
+      ) {
+        throw new GeminiAdapterError(
+          'credential',
+          lower.includes('404') || lower.includes('no longer available')
+            ? `Gemini model configuration error: ${msg.slice(0, 160)}`
+            : 'Gemini authentication failed.',
+        );
+      }
+      if (
+        lower.includes('429') ||
+        lower.includes('rate limit') ||
+        lower.includes('resource_exhausted') ||
+        lower.includes('quota')
+      ) {
+        throw new GeminiAdapterError(
+          'rate_limit',
+          'Gemini rate limit exceeded.',
+          parseRetryAfterMs(err) ?? 5000,
+        );
+      }
       throw new GeminiAdapterError(
-        'malformed_output',
-        'Gemini CLI returned non-JSON output.',
+        'transient',
+        `Gemini SDK error: ${msg.slice(0, 200)}`,
       );
     }
 
-    const validated = geminiOutputSchema.safeParse(parsedJson);
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(stripJsonFences(rawText));
+    } catch {
+      throw new GeminiAdapterError(
+        'malformed_output',
+        'Gemini SDK returned non-JSON output.',
+      );
+    }
+
+    const validated = req.schema.safeParse(parsedJson);
     if (!validated.success) {
       throw new GeminiAdapterError(
         'malformed_output',
@@ -104,112 +227,9 @@ export class TerminalGeminiAdapter implements GeminiAdapter {
     }
 
     return {
-      model,
+      model: resolvedModel,
       output: validated.data,
-      tokenUsage: null,
+      tokenUsage,
     };
-  }
-
-  private execCli(
-    cliPath: string,
-    model: string,
-    apiKey: string,
-    stdinPayload: string,
-    timeoutMs: number,
-  ): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const child = spawn(cliPath, ['-m', model, '--output-format', 'json'], {
-        cwd: os.tmpdir(),
-        env: {
-          PATH: process.env.PATH ?? '',
-          HOME: os.tmpdir(),
-          GEMINI_API_KEY: apiKey,
-        },
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-
-      let stdout = '';
-      let stderr = '';
-      let settled = false;
-
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          child.kill('SIGKILL');
-          reject(
-            new GeminiAdapterError(
-              'transient',
-              `Gemini CLI timed out after ${timeoutMs}ms.`,
-            ),
-          );
-        }
-      }, timeoutMs);
-
-      child.stdout.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8');
-      });
-      child.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-
-      child.on('error', (err) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(
-            new GeminiAdapterError(
-              'transient',
-              `Gemini CLI spawn error: ${err.message}`,
-            ),
-          );
-        }
-      });
-
-      child.on('close', (code) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-
-        if (code === 0) {
-          resolve(stdout.trim());
-          return;
-        }
-
-        const lower = stderr.toLowerCase();
-        if (
-          lower.includes('401') ||
-          lower.includes('403') ||
-          lower.includes('api key') ||
-          lower.includes('unauthenticated')
-        ) {
-          reject(
-            new GeminiAdapterError(
-              'credential',
-              'Gemini authentication failed.',
-            ),
-          );
-          return;
-        }
-        if (lower.includes('429') || lower.includes('rate limit')) {
-          reject(
-            new GeminiAdapterError(
-              'rate_limit',
-              'Gemini rate limit exceeded.',
-              5000,
-            ),
-          );
-          return;
-        }
-        reject(
-          new GeminiAdapterError(
-            'transient',
-            `Gemini CLI exited with code ${code ?? 'unknown'}.`,
-          ),
-        );
-      });
-
-      child.stdin.write(stdinPayload);
-      child.stdin.end();
-    });
   }
 }
