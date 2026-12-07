@@ -113,6 +113,58 @@ export function resolveMentionedDates(
   const { year, month, day } = parseLocalDate(asOfDate);
   const currentDow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
 
+  const resolveDayOfMonthOnOrAfter = (dom: number, anchor: LocalDate): LocalDate | null => {
+    if (dom < 1 || dom > 31) return null;
+    const p = parseLocalDate(anchor);
+    const candidateMonth = dom >= p.day ? p.month : (p.month % 12) + 1;
+    const candidateYear = dom >= p.day || p.month < 12 ? p.year : p.year + 1;
+    const iso = `${candidateYear}-${String(candidateMonth).padStart(2, '0')}-${String(dom).padStart(2, '0')}`;
+    try {
+      parseLocalDate(iso);
+      return iso;
+    } catch {
+      return null;
+    }
+  };
+
+  const fromToMatch =
+    /\bfrom\s+(\d{1,2})(?:st|nd|rd|th)?\s+(?:to|till|until|through|-)\s+(\d{1,2})(?:st|nd|rd|th)?\b/i.exec(
+      lower,
+    );
+  const tillMatch =
+    /\b(?:till|until|through)\s+(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\b/i.exec(
+      lower,
+    );
+  if (fromToMatch) {
+    const startIso = resolveDayOfMonthOnOrAfter(Number(fromToMatch[1]), asOfDate);
+    const endIso = startIso
+      ? resolveDayOfMonthOnOrAfter(Number(fromToMatch[2]), startIso)
+      : null;
+    if (startIso && endIso) {
+      let cur = startIso;
+      for (let i = 0; i < 14 && cur <= endIso; i++) {
+        dates.add(cur);
+        cur = addDays(cur, 1);
+      }
+    }
+  } else if (tillMatch) {
+    const endIso = resolveDayOfMonthOnOrAfter(Number(tillMatch[1]), asOfDate);
+    if (endIso) {
+      let cur = asOfDate;
+      for (let i = 0; i < 14 && cur <= endIso; i++) {
+        dates.add(cur);
+        cur = addDays(cur, 1);
+      }
+    }
+  } else {
+    const ordMatches = lower.match(/\b(\d{1,2})(?:st|nd|rd|th)\b/g) ?? [];
+    for (const m of ordMatches) {
+      const dom = Number(m.replace(/\D/g, ''));
+      const iso = resolveDayOfMonthOnOrAfter(dom, asOfDate);
+      if (iso) dates.add(iso);
+    }
+  }
+
   for (const [name, targetDow] of Object.entries(WEEKDAY_NAMES)) {
     if (new RegExp(`\\b${name}\\b`, 'i').test(lower)) {
       if (preferPastForLogOrLookup) {
