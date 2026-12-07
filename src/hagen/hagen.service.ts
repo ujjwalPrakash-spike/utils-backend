@@ -13,9 +13,12 @@ import { ClockService } from '../common/clock.service';
 import { AppConfigService } from '../config/app-config.service';
 import { DatabaseService } from '../database/database.service';
 import {
+  ceChapters,
   ceRevisions,
+  hagenMemory,
   hagenProposals,
   hagenRuns,
+  milestones,
   planVersions,
   type HagenRunRecord,
 } from '../database/schema';
@@ -28,6 +31,7 @@ import {
 } from './gemini.adapter';
 import {
   HagenContextService,
+  type EvaluatedHagenContext,
   type HagenOptionSummary,
 } from './hagen-context.service';
 import { buildHagenLangGraph } from './hagen.graph';
@@ -536,40 +540,18 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       // Reuse saved preparation if already prepared on an earlier attempt
       const savedPrep = run.preparedRequest as {
         prepared?: boolean;
+        evaluated?: EvaluatedHagenContext;
         targetDates?: string[];
-        needsClarification?: boolean;
-        clarificationQuestion?: string | null;
-        alreadyFree?: boolean;
-        basePlanVersionId?: string | null;
-        factRevision?: string | null;
-        options?: HagenOptionSummary[];
-        compactContext?: Record<string, unknown>;
       } | null;
 
-      let evaluated: {
-        targetDates: string[];
-        basePlanVersionId: string | null;
-        factRevision: string | null;
-        needsClarification: boolean;
-        clarificationQuestion: string | null;
-        alreadyFree: boolean;
-        options: HagenOptionSummary[];
-        compactContext: Record<string, unknown>;
-      };
+      let evaluated: EvaluatedHagenContext;
 
-      if (savedPrep?.prepared && savedPrep.compactContext) {
-        evaluated = {
-          targetDates: savedPrep.targetDates ?? [],
-          basePlanVersionId: savedPrep.basePlanVersionId ?? null,
-          factRevision: savedPrep.factRevision ?? null,
-          needsClarification: Boolean(savedPrep.needsClarification),
-          clarificationQuestion: savedPrep.clarificationQuestion ?? null,
-          alreadyFree: Boolean(savedPrep.alreadyFree),
-          options: savedPrep.options ?? [],
-          compactContext: savedPrep.compactContext,
-        };
+      if (savedPrep?.prepared && savedPrep.evaluated) {
+        evaluated = savedPrep.evaluated;
       } else {
         let inheritedDates: string[] = [];
+        let inheritedChapterId: string | null = null;
+        let inheritedProposalId: string | null = null;
         if (run.parentRunId) {
           const [parentRun] = await this.database.db
             .select()
@@ -578,14 +560,26 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
             .limit(1);
           const parentPrep = parentRun?.preparedRequest as {
             targetDates?: string[];
+            evaluated?: EvaluatedHagenContext;
           } | null;
-          inheritedDates = parentPrep?.targetDates ?? [];
+          inheritedDates =
+            parentPrep?.evaluated?.targetDates ?? parentPrep?.targetDates ?? [];
+          inheritedChapterId = parentPrep?.evaluated?.chapterId ?? null;
+          const [parentProp] = await this.database.db
+            .select({ id: hagenProposals.id })
+            .from(hagenProposals)
+            .where(eq(hagenProposals.sourceRunId, run.parentRunId))
+            .orderBy(desc(hagenProposals.createdAt))
+            .limit(1);
+          inheritedProposalId = parentProp?.id ?? null;
         }
 
         evaluated = await this.contextService.prepareAndEvaluateFreeText({
           originalRequest: run.originalRequest,
           asOfDate: run.contextCutoff,
           inheritedDates,
+          inheritedChapterId,
+          inheritedProposalId,
           explicitDates: savedPrep?.targetDates ?? undefined,
         });
 
@@ -605,6 +599,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           scheduleProposalId: null,
           options: [],
           explanation: {
+            intent: evaluated.intent,
             needsClarification: true,
             clarificationQuestion: evaluated.clarificationQuestion,
             summary: evaluated.clarificationQuestion,
@@ -638,9 +633,13 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         trigger: run.trigger,
         originalRequest: run.originalRequest,
         asOfDate: run.contextCutoff,
+        intent: evaluated.intent,
         alreadyFree: evaluated.alreadyFree,
+        missingPlan: evaluated.missingPlan,
         targetDates: evaluated.targetDates,
         compactContext: evaluated.compactContext,
+        deterministicSummary: evaluated.deterministicSummary,
+        deterministicRecommendation: evaluated.deterministicRecommendation,
         options: evaluated.options,
         explanation: null,
         model: null,
@@ -648,12 +647,40 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         repairAttempts: run.repairAttempts,
       });
 
+      const shouldCreateProposal =
+        !evaluated.alreadyFree &&
+        !evaluated.missingPlan &&
+        !evaluated.readOnlySimulation &&
+        !evaluated.selectedOptionPreview &&
+        evaluated.options.length > 0;
+
       await this.publishWithFence(run.id, leaseToken, {
         basePlanVersionId: evaluated.basePlanVersionId,
         factRevision: evaluated.factRevision,
         scheduleProposalId: null,
-        options: evaluated.alreadyFree ? [] : evaluated.options,
-        explanation: finalState.explanation!,
+        options: shouldCreateProposal ? evaluated.options : [],
+        explanation: {
+          ...finalState.explanation!,
+          intent: evaluated.intent,
+          missingPlan: evaluated.missingPlan,
+          readOnlySimulation: evaluated.readOnlySimulation,
+          singleOptionReason: evaluated.singleOptionReason,
+          undoAction: evaluated.undoAction,
+          selectedOptionPreview: evaluated.selectedOptionPreview,
+          dateRange: evaluated.dateRange,
+          simulatedOptions: evaluated.readOnlySimulation
+            ? evaluated.options.map((o) => ({
+                optionId: o.optionId,
+                label: o.label,
+                kind: o.kind,
+                datesFreed: o.datesFreed,
+                bufferDaysConsumed: o.bufferDaysConsumed,
+                remainingBufferDays: o.remainingBufferDays,
+                protectedConflicts: o.protectedConflicts,
+                movedMilestones: o.movedMilestones,
+              }))
+            : undefined,
+        },
         model: finalState.model ?? 'unknown',
         tokenUsage: finalState.tokenUsage,
         repairAttempts: finalState.repairAttempts ?? 0,
@@ -665,18 +692,85 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  async undoRunAction(runId: string) {
+    const [run] = await this.database.db
+      .select()
+      .from(hagenRuns)
+      .where(eq(hagenRuns.id, runId))
+      .limit(1);
+    if (!run) {
+      throw new NotFoundException(`Hagen run "${runId}" not found.`);
+    }
+
+    const validated = run.validatedOutput as {
+      undoAction?: {
+        type?: string;
+        chapterId?: string;
+        previousFirstPassCompletedOn?: string | null;
+        milestoneId?: string | null;
+        previousMilestoneStatus?: string;
+        previousMilestoneCompletedOn?: string | null;
+        savedMemoryId?: string | null;
+        undone?: boolean;
+      } | null;
+    } | null;
+
+    const undo = validated?.undoAction;
+    if (!undo || undo.type !== 'undo_ce_chapter_completion' || !undo.chapterId) {
+      throw new BadRequestException('No undoable action on this Hagen run.');
+    }
+    if (undo.undone) {
+      return { idempotent: true, run };
+    }
+
+    const now = this.clock.now();
+    await this.database.db.transaction(async (tx) => {
+      await tx
+        .update(ceChapters)
+        .set({
+          firstPassCompletedOn: undo.previousFirstPassCompletedOn ?? null,
+          updatedAt: now,
+        })
+        .where(eq(ceChapters.id, undo.chapterId!));
+
+      if (undo.milestoneId) {
+        await tx
+          .update(milestones)
+          .set({
+            status: undo.previousMilestoneStatus ?? 'pending',
+            completedOn: undo.previousMilestoneCompletedOn ?? null,
+            updatedAt: now,
+          })
+          .where(eq(milestones.id, undo.milestoneId));
+      }
+
+      if (undo.savedMemoryId) {
+        await tx
+          .update(hagenMemory)
+          .set({ confirmationStatus: 'retired', updatedAt: now })
+          .where(eq(hagenMemory.id, undo.savedMemoryId));
+      }
+
+      await tx
+        .update(hagenRuns)
+        .set({
+          validatedOutput: {
+            ...validated,
+            undoAction: { ...undo, undone: true },
+          },
+          updatedAt: now,
+        })
+        .where(eq(hagenRuns.id, run.id));
+    });
+
+    const refreshed = await this.getRunStatus(run.id);
+    return { idempotent: false, ...refreshed };
+  }
+
   private async savePreparedWithFence(
     runId: string,
     leaseToken: number,
-    evaluated: {
-      targetDates: string[];
-      alreadyFree: boolean;
-      basePlanVersionId: string | null;
-      factRevision: string | null;
-      options: HagenOptionSummary[];
-      compactContext: Record<string, unknown>;
-      contextRefs?: Record<string, unknown>;
-    },
+    evaluated: EvaluatedHagenContext,
   ): Promise<boolean> {
     const updated = await this.database.db
       .update(hagenRuns)
@@ -690,6 +784,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           factRevision: evaluated.factRevision,
           options: evaluated.options,
           compactContext: evaluated.compactContext,
+          evaluated,
         },
         contextRefs: evaluated.contextRefs,
         updatedAt: this.clock.now(),

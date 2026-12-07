@@ -1,5 +1,9 @@
 import { Module } from '@nestjs/common';
+import { CeModule } from '../ce/ce.module';
+import { PlacementModule } from '../placement/placement.module';
 import { PlanningModule } from '../planning/planning.module';
+import { SocialModule } from '../social/social.module';
+import { WeeklyReviewModule } from '../weekly-review/weekly-review.module';
 import { GEMINI_ADAPTER, SdkGeminiAdapter } from './gemini.adapter';
 import { HagenContextService } from './hagen-context.service';
 import { HagenMemoryService } from './hagen-memory.service';
@@ -7,7 +11,13 @@ import { HagenController } from './hagen.controller';
 import { HagenService } from './hagen.service';
 
 @Module({
-  imports: [PlanningModule],
+  imports: [
+    PlanningModule,
+    WeeklyReviewModule,
+    CeModule,
+    PlacementModule,
+    SocialModule,
+  ],
   controllers: [HagenController],
   providers: [
     HagenMemoryService,

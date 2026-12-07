@@ -64,6 +64,12 @@ export class HagenController {
     return this.hagenService.resumeCredentialPausedRun(runId);
   }
 
+  @Post('runs/:id/undo')
+  @HttpCode(HttpStatus.OK)
+  undoRunAction(@Param('id', new ParseUUIDPipe()) runId: string) {
+    return this.hagenService.undoRunAction(runId);
+  }
+
   @Get('proposals/:id')
   getProposal(@Param('id', new ParseUUIDPipe()) proposalId: string) {
     return this.hagenService.getProposal(proposalId);

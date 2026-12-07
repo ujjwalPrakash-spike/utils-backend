@@ -2,15 +2,20 @@ import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
 import type { LocalDate } from '../planning/date-utils';
 import type { GeminiAdapter, GeminiStructuredOutput } from './gemini.adapter';
 import type { HagenOptionSummary } from './hagen-context.service';
+import type { HagenIntentKind } from './hagen-intent';
 
 export const HagenGraphState = Annotation.Root({
   runId: Annotation<string>(),
   trigger: Annotation<string>(),
   originalRequest: Annotation<string>(),
   asOfDate: Annotation<LocalDate>(),
+  intent: Annotation<HagenIntentKind>(),
   alreadyFree: Annotation<boolean>(),
+  missingPlan: Annotation<boolean>(),
   targetDates: Annotation<LocalDate[]>(),
   compactContext: Annotation<Record<string, unknown>>(),
+  deterministicSummary: Annotation<string | null>(),
+  deterministicRecommendation: Annotation<string | null>(),
   options: Annotation<HagenOptionSummary[]>(),
   explanation: Annotation<GeminiStructuredOutput | null>(),
   model: Annotation<string | null>(),
@@ -30,24 +35,42 @@ export function buildHagenLangGraph(deps: {
 }) {
   const MAX_REPAIR_ATTEMPTS = 2;
 
-  const prepareNode = async (state: HagenGraphStateType) => {
-    if (deps.onStep) await deps.onStep('prepared', state);
+  const understandNode = async (state: HagenGraphStateType) => {
+    if (deps.onStep) await deps.onStep('understood', state);
     return {};
   };
 
-  const scheduleNode = async (state: HagenGraphStateType) => {
+  const retrieveNode = async (state: HagenGraphStateType) => {
+    if (deps.onStep) await deps.onStep('retrieved', state);
+    return {};
+  };
+
+  const dispatchNode = async (state: HagenGraphStateType) => {
     if (deps.onStep) await deps.onStep('scheduled', state);
     return {};
   };
 
-  const explainNode = async (state: HagenGraphStateType) => {
-    // Structured-event path (chapter_completed) bypasses prompt rewrite / Gemini prose
+  const composeNode = async (state: HagenGraphStateType) => {
+    // Structured-event path (chapter_completed) or missing-plan guard
     if (state.trigger === 'chapter_completed') {
       return {
         explanation: {
           summary:
-            'First-pass chapter completion recorded; deterministic revision suggestion is ready for approval.',
+            'First-pass chapter completion recorded; revision suggestion is ready for approval.',
           recommendation: 'Approve the suggested revision date when ready.',
+        },
+        model: 'deterministic-policy',
+        tokenUsage: null,
+      };
+    }
+
+    if (state.missingPlan && state.deterministicSummary) {
+      return {
+        explanation: {
+          summary: state.deterministicSummary,
+          recommendation:
+            state.deterministicRecommendation ??
+            'Create a Base Plan before requesting schedule changes.',
         },
         model: 'deterministic-policy',
         tokenUsage: null,
@@ -61,7 +84,7 @@ export function buildHagenLangGraph(deps: {
       try {
         const res = await deps.geminiAdapter.generateStructured({
           systemInstruction:
-            'You are Hagen, Dockstation planning advisor. Explain the deterministic schedule options concisely using only the provided JSON context. Return valid JSON matching {summary, recommendation, optionNotes}.',
+            'You are Hagen, Dockstation planning advisor. Explain the facts, calculations, or schedule options concisely using ONLY the provided JSON context. Never invent dates, counts, or person details not in context. Return valid JSON matching {summary, recommendation, optionNotes}.',
           userPrompt: state.originalRequest,
           context: state.compactContext,
           repairFeedback,
@@ -89,12 +112,14 @@ export function buildHagenLangGraph(deps: {
   };
 
   return new StateGraph(HagenGraphState)
-    .addNode('prepare', prepareNode)
-    .addNode('schedule', scheduleNode)
-    .addNode('explain', explainNode)
-    .addEdge(START, 'prepare')
-    .addEdge('prepare', 'schedule')
-    .addEdge('schedule', 'explain')
-    .addEdge('explain', END)
+    .addNode('understand', understandNode)
+    .addNode('retrieve', retrieveNode)
+    .addNode('dispatch', dispatchNode)
+    .addNode('compose', composeNode)
+    .addEdge(START, 'understand')
+    .addEdge('understand', 'retrieve')
+    .addEdge('retrieve', 'dispatch')
+    .addEdge('dispatch', 'compose')
+    .addEdge('compose', END)
     .compile();
 }

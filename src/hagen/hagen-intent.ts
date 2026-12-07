@@ -1,0 +1,354 @@
+import { z } from 'zod';
+import { addDays, parseLocalDate, type LocalDate } from '../planning/date-utils';
+
+export type HagenIntentKind =
+  | 'weekly_review_past'
+  | 'weekly_review_current'
+  | 'date_completions'
+  | 'readiness_check'
+  | 'log_completion'
+  | 'simulate_skip'
+  | 'free_day'
+  | 'select_proposal_option'
+  | 'social_person_query'
+  | 'clarify_ambiguous';
+
+export interface InterpretedHagenIntent {
+  intent: HagenIntentKind;
+  targetDates: LocalDate[];
+  dateRange: { from: LocalDate; to: LocalDate } | null;
+  chapterQuery: string | null;
+  observationNote: string | null;
+  examQuery: 'ssc_je' | 'gate_psu' | 'ese' | null;
+  optionIndex: number | null;
+  personQuery: string | null;
+  confidence: 'high' | 'medium';
+}
+
+export const llmIntentSchema = z.object({
+  intent: z.enum([
+    'weekly_review_past',
+    'weekly_review_current',
+    'date_completions',
+    'readiness_check',
+    'log_completion',
+    'simulate_skip',
+    'free_day',
+    'select_proposal_option',
+    'social_person_query',
+    'clarify_ambiguous',
+  ]),
+  chapterQuery: z.string().nullable().optional(),
+  examQuery: z.enum(['ssc_je', 'gate_psu', 'ese']).nullable().optional(),
+  optionIndex: z.number().int().min(0).max(5).nullable().optional(),
+  personQuery: z.string().nullable().optional(),
+});
+
+const WEEKDAY_NAMES: Record<string, number> = {
+  sunday: 0,
+  monday: 1,
+  tuesday: 2,
+  wednesday: 3,
+  thursday: 4,
+  friday: 5,
+  saturday: 6,
+};
+
+export function getMondayOfWeek(date: LocalDate): LocalDate {
+  const { year, month, day } = parseLocalDate(date);
+  const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  const offsetToMonday = dow === 0 ? -6 : 1 - dow;
+  return addDays(date, offsetToMonday);
+}
+
+export function getLastCompletedWeekRange(asOfDate: LocalDate): {
+  from: LocalDate;
+  to: LocalDate;
+} {
+  const thisMonday = getMondayOfWeek(asOfDate);
+  const lastMonday = addDays(thisMonday, -7);
+  const lastSunday = addDays(thisMonday, -1);
+  return { from: lastMonday, to: lastSunday };
+}
+
+export function getCurrentWeekRange(asOfDate: LocalDate): {
+  from: LocalDate;
+  to: LocalDate;
+} {
+  return { from: getMondayOfWeek(asOfDate), to: asOfDate };
+}
+
+/**
+ * Resolves explicit ISO dates, "yesterday"/"today"/"tomorrow", and weekday names
+ * in text without assuming a weekday automatically means "free this day".
+ */
+export function resolveMentionedDates(
+  text: string,
+  asOfDate: LocalDate,
+  preferPastForLogOrLookup = false,
+): LocalDate[] {
+  const dates = new Set<LocalDate>();
+  const lower = text.toLowerCase();
+
+  const isoMatches = text.match(/\b\d{4}-\d{2}-\d{2}\b/g) ?? [];
+  for (const d of isoMatches) {
+    try {
+      parseLocalDate(d);
+      dates.add(d);
+    } catch {
+      // ignore invalid ISO date strings
+    }
+  }
+
+  if (/\byesterday\b/.test(lower)) {
+    dates.add(addDays(asOfDate, -1));
+  }
+  if (/\btoday\b/.test(lower)) {
+    dates.add(asOfDate);
+  }
+  if (/\btomorrow\b/.test(lower)) {
+    dates.add(addDays(asOfDate, 1));
+  }
+
+  const { year, month, day } = parseLocalDate(asOfDate);
+  const currentDow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+
+  for (const [name, targetDow] of Object.entries(WEEKDAY_NAMES)) {
+    if (new RegExp(`\\b${name}\\b`, 'i').test(lower)) {
+      if (preferPastForLogOrLookup) {
+        const backDelta = (currentDow - targetDow + 7) % 7;
+        dates.add(addDays(asOfDate, -backDelta));
+      } else {
+        const forwardDelta = (targetDow - currentDow + 7) % 7;
+        dates.add(addDays(asOfDate, forwardDelta));
+      }
+    }
+  }
+
+  return [...dates].sort();
+}
+
+export function classifyHagenIntentDeterministic(params: {
+  text: string;
+  asOfDate: LocalDate;
+  inheritedDates?: LocalDate[];
+  hasPendingProposal?: boolean;
+  knownPersonNames?: string[];
+}): InterpretedHagenIntent {
+  const { text, asOfDate } = params;
+  const lower = text.toLowerCase().trim();
+
+  // 1. Follow-up option selection ("Take the second option", "Choose option B")
+  if (
+    /\b(first|second|third|1st|2nd|3rd|option\s*[a-c1-3])\b/i.test(lower) &&
+    (/\b(take|choose|pick|select|use|go with|approve)\b/i.test(lower) ||
+      params.hasPendingProposal)
+  ) {
+    let optionIndex: number | null = null;
+    if (/\b(first|1st|option\s*a|option\s*1)\b/i.test(lower)) optionIndex = 0;
+    else if (/\b(second|2nd|option\s*b|option\s*2)\b/i.test(lower))
+      optionIndex = 1;
+    else if (/\b(third|3rd|option\s*c|option\s*3)\b/i.test(lower))
+      optionIndex = 2;
+
+    return {
+      intent: 'select_proposal_option',
+      targetDates: params.inheritedDates ?? [],
+      dateRange: null,
+      chapterQuery: null,
+      observationNote: null,
+      examQuery: null,
+      optionIndex,
+      personQuery: null,
+      confidence: 'high',
+    };
+  }
+
+  // 2. Weekly review (past completed week vs current week through today)
+  if (
+    /\bhow was (my|the|last) week\b/i.test(lower) ||
+    /\blast week\b.*\b(summary|review|go|went|was)\b/i.test(lower)
+  ) {
+    return {
+      intent: 'weekly_review_past',
+      targetDates: [],
+      dateRange: getLastCompletedWeekRange(asOfDate),
+      chapterQuery: null,
+      observationNote: null,
+      examQuery: null,
+      optionIndex: null,
+      personQuery: null,
+      confidence: 'high',
+    };
+  }
+
+  if (
+    /\bhow am i doing this week\b/i.test(lower) ||
+    /\bthis week\b.*\b(summary|review|briefing|status|doing)\b/i.test(lower)
+  ) {
+    return {
+      intent: 'weekly_review_current',
+      targetDates: [],
+      dateRange: getCurrentWeekRange(asOfDate),
+      chapterQuery: null,
+      observationNote: null,
+      examQuery: null,
+      optionIndex: null,
+      personQuery: null,
+      confidence: 'high',
+    };
+  }
+
+  // 3. Readiness check ("Am I on track for SSC JE?")
+  if (
+    /\bon track\b|\breadiness\b|\bprepared for\b/i.test(lower) &&
+    /\b(ssc\s*je|gate|psu|ese|upsc)\b/i.test(lower)
+  ) {
+    const examQuery = /ssc\s*je/i.test(lower)
+      ? 'ssc_je'
+      : /gate|psu/i.test(lower)
+        ? 'gate_psu'
+        : 'ese';
+    return {
+      intent: 'readiness_check',
+      targetDates: [],
+      dateRange: null,
+      chapterQuery: null,
+      observationNote: null,
+      examQuery,
+      optionIndex: null,
+      personQuery: null,
+      confidence: 'high',
+    };
+  }
+
+  // 4. Date completions lookup ("What did I finish on Friday?")
+  // Note: A weekday in a lookup question is NOT evidence to free that day.
+  if (
+    /\bwhat did i\b|\bwhat have i\b|\bcompleted on\b|\bfinished on\b/i.test(
+      lower,
+    )
+  ) {
+    const dates = resolveMentionedDates(text, asOfDate, true);
+    return {
+      intent: 'date_completions',
+      targetDates: dates.length > 0 ? dates : (params.inheritedDates ?? []),
+      dateRange: null,
+      chapterQuery: null,
+      observationNote: null,
+      examQuery: null,
+      optionIndex: null,
+      personQuery: null,
+      confidence: 'high',
+    };
+  }
+
+  // 5. Conversational completion logging ("Finished Soil Mechanics yesterday. The sheet took longer than expected.")
+  if (
+    /^\s*(i\s+)?(finished|completed|done with)\b/i.test(lower) ||
+    /\b(finished|completed)\b.+\b(yesterday|today)\b/i.test(lower)
+  ) {
+    const dates = resolveMentionedDates(text, asOfDate, true);
+    const sentences = text
+      .split(/[.!?]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const firstSentence = sentences[0] ?? text;
+    const observationNote =
+      sentences.length > 1 ? sentences.slice(1).join('. ') : null;
+    const chapterMatch =
+      /(?:finished|completed|done with)\s+(.+?)(?:\s+(?:yesterday|today|on\s+\w+|\d{4}-\d{2}-\d{2}))?$/i.exec(
+        firstSentence,
+      );
+    const chapterQuery = chapterMatch?.[1]?.trim() ?? null;
+
+    return {
+      intent: 'log_completion',
+      targetDates: dates.length > 0 ? dates : [asOfDate],
+      dateRange: null,
+      chapterQuery,
+      observationNote,
+      examQuery: null,
+      optionIndex: null,
+      personQuery: null,
+      confidence: 'high',
+    };
+  }
+
+  // 6. Explicit person query (only if a known person is explicitly named)
+  if (params.knownPersonNames && params.knownPersonNames.length > 0) {
+    const matchedPerson = params.knownPersonNames.find((name) =>
+      new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(
+        text,
+      ),
+    );
+    if (
+      matchedPerson &&
+      !/\b(free|skip|move|reschedule|week)\b/i.test(lower)
+    ) {
+      return {
+        intent: 'social_person_query',
+        targetDates: [],
+        dateRange: null,
+        chapterQuery: null,
+        observationNote: null,
+        examQuery: null,
+        optionIndex: null,
+        personQuery: matchedPerson,
+        confidence: 'high',
+      };
+    }
+  }
+
+  // 7. What-if skip simulation ("What happens if I skip Friday?")
+  if (
+    /\bwhat happens if\b|\bwhat if i skip\b|\bif i skip\b/i.test(lower)
+  ) {
+    const dates = resolveMentionedDates(text, asOfDate, false);
+    return {
+      intent: 'simulate_skip',
+      targetDates: dates.length > 0 ? dates : (params.inheritedDates ?? []),
+      dateRange: null,
+      chapterQuery: null,
+      observationNote: null,
+      examQuery: null,
+      optionIndex: null,
+      personQuery: null,
+      confidence: 'high',
+    };
+  }
+
+  // 8. Free-day scheduling request ("Can I keep Friday free?", "keep 2026-12-11 off")
+  if (
+    /\b(keep|make|leave|have|take)\b.*\b(free|off)\b/i.test(lower) ||
+    /\bday off\b/i.test(lower)
+  ) {
+    const dates = resolveMentionedDates(text, asOfDate, false);
+    return {
+      intent: 'free_day',
+      targetDates: dates.length > 0 ? dates : (params.inheritedDates ?? []),
+      dateRange: null,
+      chapterQuery: null,
+      observationNote: null,
+      examQuery: null,
+      optionIndex: null,
+      personQuery: null,
+      confidence: dates.length > 0 ? 'high' : 'medium',
+    };
+  }
+
+  // Fallback: ambiguous request -> ask clarification or LLM intent fallback
+  const fallbackDates = resolveMentionedDates(text, asOfDate, false);
+  return {
+    intent: fallbackDates.length > 0 ? 'free_day' : 'clarify_ambiguous',
+    targetDates:
+      fallbackDates.length > 0 ? fallbackDates : (params.inheritedDates ?? []),
+    dateRange: null,
+    chapterQuery: null,
+    observationNote: null,
+    examQuery: null,
+    optionIndex: null,
+    personQuery: null,
+    confidence: 'medium',
+  };
+}
