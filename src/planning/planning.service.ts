@@ -1226,7 +1226,10 @@ export class PlanningService {
         return {
           planVersionId: newVersion.id,
           milestoneId: m.id,
-          startDate: nextSched.startDate,
+          startDate:
+            nextSched.startDate <= nextSched.dueDate
+              ? nextSched.startDate
+              : nextSched.dueDate,
           dueDate: nextSched.dueDate,
           originalEstimateDays: oldSched.originalEstimateDays,
           remainingEstimateDays: String(nextSched.remainingEstimateDays),

@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type, type Schema } from '@google/genai';
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
 import { AppConfigService } from '../config/app-config.service';
@@ -8,7 +8,10 @@ export const GEMINI_ADAPTER = Symbol('GEMINI_ADAPTER');
 export const geminiOutputSchema = z.object({
   summary: z.string().min(1),
   recommendation: z.string().min(1),
-  optionNotes: z.record(z.string(), z.string()).optional(),
+  optionNotes: z.preprocess(
+    (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined),
+    z.record(z.string(), z.string()).optional(),
+  ),
 });
 
 export type GeminiStructuredOutput = z.infer<typeof geminiOutputSchema>;
@@ -54,6 +57,7 @@ export interface GeminiJsonRequest<T> {
   userPrompt: string;
   context: Record<string, unknown>;
   schema: z.ZodType<T>;
+  responseSchema?: Schema;
   repairFeedback?: string;
 }
 
@@ -105,6 +109,14 @@ export class SdkGeminiAdapter implements GeminiAdapter {
       userPrompt: req.userPrompt,
       context: req.context,
       schema: geminiOutputSchema,
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          summary: { type: Type.STRING },
+          recommendation: { type: Type.STRING },
+        },
+        required: ['summary', 'recommendation'],
+      },
       repairFeedback: req.repairFeedback,
     });
   }
@@ -139,6 +151,7 @@ export class SdkGeminiAdapter implements GeminiAdapter {
           config: {
             systemInstruction: req.systemInstruction,
             responseMimeType: 'application/json',
+            ...(req.responseSchema ? { responseSchema: req.responseSchema } : {}),
             temperature: 0.2,
           },
         }),
@@ -218,7 +231,20 @@ export class SdkGeminiAdapter implements GeminiAdapter {
       );
     }
 
-    const validated = req.schema.safeParse(parsedJson);
+    let validated = req.schema.safeParse(parsedJson);
+    if (
+      !validated.success &&
+      Array.isArray(parsedJson) &&
+      parsedJson.length === 1 &&
+      parsedJson[0] !== null &&
+      typeof parsedJson[0] === 'object' &&
+      !Array.isArray(parsedJson[0])
+    ) {
+      const unwrapped = req.schema.safeParse(parsedJson[0]);
+      if (unwrapped.success) {
+        validated = unwrapped;
+      }
+    }
     if (!validated.success) {
       throw new GeminiAdapterError(
         'malformed_output',

@@ -879,7 +879,11 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         }
       }
 
-      if (result.parentRunId) {
+      if (
+        result.parentRunId &&
+        !result.alreadyFree &&
+        result.options.length > 0
+      ) {
         await tx
           .update(hagenProposals)
           .set({ status: 'superseded', updatedAt: this.clock.now() })

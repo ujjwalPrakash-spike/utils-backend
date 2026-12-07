@@ -84,7 +84,7 @@ export function buildHagenLangGraph(deps: {
       try {
         const res = await deps.geminiAdapter.generateStructured({
           systemInstruction:
-            'You are Hagen, Dockstation planning advisor. Explain the facts, calculations, or schedule options concisely using ONLY the provided JSON context. Never invent dates, counts, or person details not in context. Return valid JSON matching {summary, recommendation, optionNotes}.',
+            'You are Hagen, Dockstation planning advisor. Explain the facts, calculations, or schedule options concisely using ONLY the provided JSON context. Never invent dates, counts, or person details not in context. Return a single JSON object with keys "summary" (string) and "recommendation" (string).',
           userPrompt: state.originalRequest,
           context: state.compactContext,
           repairFeedback,
