@@ -139,86 +139,114 @@ export class SdkGeminiAdapter implements GeminiAdapter {
       ...(req.repairFeedback ? { repairFeedback: req.repairFeedback } : {}),
     });
 
+    const fallbackPool = [
+      model,
+      'gemini-3.5-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-3.8-flash',
+    ];
+    const candidateModels = [...new Set(fallbackPool.filter(Boolean))];
+
     let rawText = '';
     let resolvedModel = model;
     let tokenUsage: GeminiTokenUsage | null = null;
+    let lastError: GeminiAdapterError | null = null;
 
-    try {
-      const response = await Promise.race([
-        ai.models.generateContent({
-          model,
-          contents: promptPayload,
-          config: {
-            systemInstruction: req.systemInstruction,
-            responseMimeType: 'application/json',
-            ...(req.responseSchema ? { responseSchema: req.responseSchema } : {}),
-            temperature: 0.2,
-          },
-        }),
-        new Promise<never>((_, reject) =>
-          setTimeout(
-            () =>
-              reject(
-                new GeminiAdapterError(
-                  'transient',
-                  `Gemini SDK request timed out after ${timeoutMs}ms.`,
+    for (const candidateModel of candidateModels) {
+      try {
+        const response = await Promise.race([
+          ai.models.generateContent({
+            model: candidateModel,
+            contents: promptPayload,
+            config: {
+              systemInstruction: req.systemInstruction,
+              responseMimeType: 'application/json',
+              ...(req.responseSchema
+                ? { responseSchema: req.responseSchema }
+                : {}),
+              temperature: 0.2,
+            },
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(
+              () =>
+                reject(
+                  new GeminiAdapterError(
+                    'transient',
+                    `Gemini SDK request timed out after ${timeoutMs}ms.`,
+                  ),
                 ),
-              ),
-            timeoutMs,
+              timeoutMs,
+            ),
           ),
-        ),
-      ]);
+        ]);
 
-      rawText = response.text ?? '';
-      if (response.modelVersion) {
-        resolvedModel = response.modelVersion;
-      }
-      if (response.usageMetadata) {
-        tokenUsage = {
-          promptTokens: response.usageMetadata.promptTokenCount,
-          completionTokens: response.usageMetadata.candidatesTokenCount,
-          totalTokens: response.usageMetadata.totalTokenCount,
-        };
-      }
-    } catch (err) {
-      if (err instanceof GeminiAdapterError) {
-        throw err;
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      const lower = msg.toLowerCase();
-      if (
-        lower.includes('401') ||
-        lower.includes('403') ||
-        lower.includes('404') ||
-        lower.includes('no longer available') ||
-        lower.includes('api key') ||
-        lower.includes('api_key_invalid') ||
-        lower.includes('permission_denied') ||
-        lower.includes('unauthenticated')
-      ) {
-        throw new GeminiAdapterError(
-          'credential',
-          lower.includes('404') || lower.includes('no longer available')
-            ? `Gemini model configuration error: ${msg.slice(0, 160)}`
-            : 'Gemini authentication failed.',
+        rawText = response.text ?? '';
+        resolvedModel = response.modelVersion || candidateModel;
+        if (response.usageMetadata) {
+          tokenUsage = {
+            promptTokens: response.usageMetadata.promptTokenCount,
+            completionTokens: response.usageMetadata.candidatesTokenCount,
+            totalTokens: response.usageMetadata.totalTokenCount,
+          };
+        }
+        lastError = null;
+        break;
+      } catch (err) {
+        if (err instanceof GeminiAdapterError) {
+          lastError = err;
+          if (err.category === 'credential') throw err;
+          continue;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        const lower = msg.toLowerCase();
+        if (
+          lower.includes('401') ||
+          lower.includes('403') ||
+          lower.includes('api key') ||
+          lower.includes('api_key_invalid') ||
+          lower.includes('permission_denied') ||
+          lower.includes('unauthenticated')
+        ) {
+          throw new GeminiAdapterError(
+            'credential',
+            'Gemini authentication failed.',
+          );
+        }
+        if (
+          lower.includes('404') ||
+          lower.includes('no longer available') ||
+          lower.includes('not found')
+        ) {
+          lastError = new GeminiAdapterError(
+            'credential',
+            `Gemini model configuration error: ${msg.slice(0, 160)}`,
+          );
+          continue;
+        }
+        if (
+          lower.includes('429') ||
+          lower.includes('rate limit') ||
+          lower.includes('resource_exhausted') ||
+          lower.includes('quota')
+        ) {
+          lastError = new GeminiAdapterError(
+            'rate_limit',
+            'Gemini rate limit exceeded.',
+            parseRetryAfterMs(err) ?? 5000,
+          );
+          continue;
+        }
+        lastError = new GeminiAdapterError(
+          'transient',
+          `Gemini SDK error: ${msg.slice(0, 200)}`,
         );
+        continue;
       }
-      if (
-        lower.includes('429') ||
-        lower.includes('rate limit') ||
-        lower.includes('resource_exhausted') ||
-        lower.includes('quota')
-      ) {
-        throw new GeminiAdapterError(
-          'rate_limit',
-          'Gemini rate limit exceeded.',
-          parseRetryAfterMs(err) ?? 5000,
-        );
-      }
-      throw new GeminiAdapterError(
-        'transient',
-        `Gemini SDK error: ${msg.slice(0, 200)}`,
-      );
+    }
+
+    if (lastError) {
+      throw lastError;
     }
 
     let parsedJson: unknown;
