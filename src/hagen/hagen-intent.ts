@@ -9,8 +9,10 @@ export type HagenIntentKind =
   | 'log_completion'
   | 'simulate_skip'
   | 'free_day'
+  | 'reorder_chapters'
   | 'select_proposal_option'
   | 'social_person_query'
+  | 'general_advice'
   | 'clarify_ambiguous';
 
 export interface InterpretedHagenIntent {
@@ -18,10 +20,13 @@ export interface InterpretedHagenIntent {
   targetDates: LocalDate[];
   dateRange: { from: LocalDate; to: LocalDate } | null;
   chapterQuery: string | null;
+  firstTarget?: string | null;
+  beforeTarget?: string | null;
   observationNote: string | null;
   examQuery: 'ssc_je' | 'gate_psu' | 'ese' | null;
   optionIndex: number | null;
   personQuery: string | null;
+  clarificationQuestion?: string | null;
   confidence: 'high' | 'medium';
 }
 
@@ -34,14 +39,21 @@ export const llmIntentSchema = z.object({
     'log_completion',
     'simulate_skip',
     'free_day',
+    'reorder_chapters',
     'select_proposal_option',
     'social_person_query',
+    'general_advice',
     'clarify_ambiguous',
   ]),
+  targetDates: z.array(z.string()).optional(),
   chapterQuery: z.string().nullable().optional(),
+  firstTarget: z.string().nullable().optional(),
+  beforeTarget: z.string().nullable().optional(),
+  observationNote: z.string().nullable().optional(),
   examQuery: z.enum(['ssc_je', 'gate_psu', 'ese']).nullable().optional(),
   optionIndex: z.number().int().min(0).max(5).nullable().optional(),
   personQuery: z.string().nullable().optional(),
+  clarificationQuestion: z.string().nullable().optional(),
 });
 
 const WEEKDAY_NAMES: Record<string, number> = {
@@ -320,6 +332,27 @@ export function classifyHagenIntentDeterministic(params: {
       dateRange: null,
       chapterQuery,
       observationNote,
+      examQuery: null,
+      optionIndex: null,
+      personQuery: null,
+      confidence: 'high',
+    };
+  }
+
+  // 5b. Reorder chapters/topics ("can u make engineering dynamics before som topics")
+  const reorderMatch =
+    /\b(?:make|put|move|schedule|do)\s+(.+?)\s+(?:before|ahead of|first before)\s+(.+?)\s*(?:\?|$)/i.exec(
+      lower,
+    );
+  if (reorderMatch) {
+    return {
+      intent: 'reorder_chapters',
+      targetDates: [],
+      dateRange: null,
+      chapterQuery: null,
+      firstTarget: reorderMatch[1].trim(),
+      beforeTarget: reorderMatch[2].trim(),
+      observationNote: null,
       examQuery: null,
       optionIndex: null,
       personQuery: null,

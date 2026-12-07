@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { Type } from '@google/genai';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { and, desc, eq, gte, isNull, lte } from 'drizzle-orm';
 import { CeService } from '../ce/ce.service';
 import { DatabaseService } from '../database/database.service';
@@ -34,7 +35,15 @@ import {
 import { SocialService } from '../social/social.service';
 import { WeeklyReviewService } from '../weekly-review/weekly-review.service';
 import {
+  GEMINI_ADAPTER,
+  type GeminiAdapter,
+} from './gemini.adapter';
+import {
   classifyHagenIntentDeterministic,
+  getCurrentWeekRange,
+  getLastCompletedWeekRange,
+  llmIntentSchema,
+  resolveMentionedDates,
   type HagenIntentKind,
 } from './hagen-intent';
 import { HagenMemoryService } from './hagen-memory.service';
@@ -108,6 +117,7 @@ export class HagenContextService {
     private readonly ceService: CeService,
     private readonly placementService: PlacementService,
     private readonly socialService: SocialService,
+    @Optional() @Inject(GEMINI_ADAPTER) private readonly gemini?: GeminiAdapter,
   ) {}
 
   resolveTargetDatesFromText(
@@ -160,7 +170,7 @@ export class HagenContextService {
       .orderBy(desc(hagenProposals.createdAt))
       .limit(1);
 
-    const interpreted = classifyHagenIntentDeterministic({
+    let interpreted = classifyHagenIntentDeterministic({
       text: params.originalRequest,
       asOfDate: params.asOfDate,
       inheritedDates: params.inheritedDates,
@@ -168,6 +178,20 @@ export class HagenContextService {
         Boolean(params.inheritedProposalId) || pendingProps.length > 0,
       knownPersonNames: activePeople.map((p) => p.name),
     });
+
+    if (
+      interpreted.intent === 'clarify_ambiguous' &&
+      !(params.explicitDates && params.explicitDates.length > 0)
+    ) {
+      interpreted = await this.routeWithLlmFallback({
+        originalRequest: params.originalRequest,
+        asOfDate: params.asOfDate,
+        inheritedDates: params.inheritedDates,
+        hasPendingProposal:
+          Boolean(params.inheritedProposalId) || pendingProps.length > 0,
+        knownPersonNames: activePeople.map((p) => p.name),
+      });
+    }
 
     // If caller passed explicit targetDates (API override), honor them for schedule intents
     if (
@@ -240,6 +264,22 @@ export class HagenContextService {
           memories: memorySummary,
         });
 
+      case 'reorder_chapters':
+        return this.evaluateReorderChaptersIntent(
+          interpreted.firstTarget ?? null,
+          interpreted.beforeTarget ?? null,
+          params.asOfDate,
+          memorySummary,
+        );
+
+      case 'general_advice':
+        return this.evaluateGeneralAdviceIntent(
+          params.originalRequest,
+          params.asOfDate,
+          memorySummary,
+          memories.map((m) => m.id),
+        );
+
       case 'social_person_query':
         return this.evaluateSocialPersonQuery({
           personName: interpreted.personQuery,
@@ -256,6 +296,7 @@ export class HagenContextService {
           factRevision: null,
           needsClarification: true,
           clarificationQuestion:
+            interpreted.clarificationQuestion ??
             'Which specific date or weekday are you asking about, or would you like a weekly summary or schedule change?',
           alreadyFree: false,
           missingPlan: false,
@@ -1247,6 +1288,489 @@ export class HagenContextService {
       })),
       postponementCount,
       memories,
+    };
+  }
+
+  private async routeWithLlmFallback(params: {
+    originalRequest: string;
+    asOfDate: LocalDate;
+    inheritedDates?: LocalDate[];
+    hasPendingProposal: boolean;
+    knownPersonNames: string[];
+  }) {
+    const lower = params.originalRequest.toLowerCase();
+    // Keep genuinely underspecified pronoun schedule requests as clarify_ambiguous
+    if (/\bthat day\b|\bthat date\b/.test(lower)) {
+      return classifyHagenIntentDeterministic({
+        text: params.originalRequest,
+        asOfDate: params.asOfDate,
+      });
+    }
+
+    const chapters = await this.ceService.listChapters();
+    const catalog = chapters.map((c) => ({
+      code: c.code,
+      subject: c.subject,
+      title: c.title,
+      start: c.approvedStartDate ?? null,
+      due: c.approvedDeadline ?? null,
+    }));
+
+    if (typeof this.gemini?.generateJson === 'function') {
+      try {
+        const res = await this.gemini.generateJson({
+          systemInstruction:
+            'Classify the user planning request into a single JSON object. ' +
+            'Use "reorder_chapters" when the user wants one chapter/subject scheduled before another (set firstTarget and beforeTarget). ' +
+            'Use "free_day" when the user wants to free or block dates (set targetDates as YYYY-MM-DD using asOfDate). ' +
+            'Use "simulate_skip" for read-only what-if skip questions. ' +
+            'Use "general_advice" for open-ended study, workload, priority, or status questions. ' +
+            'Use "clarify_ambiguous" ONLY if a mutating request truly lacks its target date or chapter.',
+          userPrompt: params.originalRequest,
+          context: {
+            asOfDate: params.asOfDate,
+            hasPendingProposal: params.hasPendingProposal,
+            knownPersonNames: params.knownPersonNames,
+            ceCatalog: catalog,
+          },
+          schema: llmIntentSchema,
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              intent: { type: Type.STRING },
+              targetDates: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              chapterQuery: { type: Type.STRING },
+              firstTarget: { type: Type.STRING },
+              beforeTarget: { type: Type.STRING },
+              observationNote: { type: Type.STRING },
+              examQuery: { type: Type.STRING },
+              optionIndex: { type: Type.INTEGER },
+              personQuery: { type: Type.STRING },
+              clarificationQuestion: { type: Type.STRING },
+            },
+            required: ['intent'],
+          },
+        });
+
+        const parsed = res.output;
+        const validDates = (parsed.targetDates ?? []).filter((d) => {
+          try {
+            parseLocalDate(d);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        const resolvedDates =
+          validDates.length > 0
+            ? validDates
+            : resolveMentionedDates(params.originalRequest, params.asOfDate);
+
+        return {
+          intent: parsed.intent,
+          targetDates: resolvedDates,
+          dateRange:
+            parsed.intent === 'weekly_review_past'
+              ? getLastCompletedWeekRange(params.asOfDate)
+              : parsed.intent === 'weekly_review_current'
+                ? getCurrentWeekRange(params.asOfDate)
+                : null,
+          chapterQuery: parsed.chapterQuery ?? null,
+          firstTarget: parsed.firstTarget ?? null,
+          beforeTarget: parsed.beforeTarget ?? null,
+          observationNote: parsed.observationNote ?? null,
+          examQuery: parsed.examQuery ?? null,
+          optionIndex: parsed.optionIndex ?? null,
+          personQuery: parsed.personQuery ?? null,
+          clarificationQuestion: parsed.clarificationQuestion ?? null,
+          confidence: 'medium' as const,
+        };
+      } catch {
+        // Fall through cleanly if LLM router fails or is rate-limited
+      }
+    }
+
+    return {
+      intent: 'general_advice' as const,
+      targetDates: resolveMentionedDates(params.originalRequest, params.asOfDate),
+      dateRange: null,
+      chapterQuery: null,
+      firstTarget: null,
+      beforeTarget: null,
+      observationNote: null,
+      examQuery: null,
+      optionIndex: null,
+      personQuery: null,
+      clarificationQuestion: null,
+      confidence: 'medium' as const,
+    };
+  }
+
+  private resolveChapterByQuery<
+    T extends { code: string; subject: string; title: string },
+  >(chapters: T[], rawQuery: string | null): T | null {
+    if (!rawQuery) return null;
+    let q = rawQuery.toLowerCase().replace(/\btopics?\b|\bchapters?\b/g, '').trim();
+    const aliases: Record<string, string> = {
+      som: 'strength of materials',
+      'engineering dynamics': 'engineering mechanics',
+      dynamics: 'engineering mechanics',
+      geotech: 'geotechnical',
+      fm: 'fluid mechanics',
+      sa: 'structural analysis',
+    };
+    for (const [abbr, full] of Object.entries(aliases)) {
+      if (q === abbr || q.includes(abbr)) {
+        q = full;
+        break;
+      }
+    }
+    return (
+      chapters.find((c) => c.code.toLowerCase() === q) ??
+      chapters.find((c) => c.title.toLowerCase().includes(q)) ??
+      chapters.find((c) => c.subject.toLowerCase().includes(q)) ??
+      null
+    );
+  }
+
+  private async evaluateReorderChaptersIntent(
+    firstTarget: string | null,
+    beforeTarget: string | null,
+    asOfDate: LocalDate,
+    memories: Array<{ kind: string; scope: string; content: string }>,
+  ): Promise<EvaluatedHagenContext> {
+    const currentHead = await this.planningRepo.findCurrentPlanVersion();
+    if (!currentHead) {
+      return {
+        intent: 'reorder_chapters',
+        targetDates: [],
+        dateRange: null,
+        basePlanVersionId: null,
+        factRevision: null,
+        needsClarification: false,
+        clarificationQuestion: null,
+        alreadyFree: false,
+        missingPlan: true,
+        readOnlySimulation: false,
+        singleOptionReason: null,
+        deterministicSummary: "I don't have a plan for that date yet.",
+        deterministicRecommendation:
+          'Create a Base Plan before requesting schedule changes.',
+        undoAction: null,
+        selectedOptionPreview: null,
+        chapterId: null,
+        options: [],
+        compactContext: { asOfDate, intent: 'reorder_chapters', missingPlan: true },
+        contextRefs: { asOfDate },
+      };
+    }
+
+    const chapters = await this.ceService.listChapters();
+    const firstCh = this.resolveChapterByQuery(chapters, firstTarget);
+    const beforeCh = this.resolveChapterByQuery(chapters, beforeTarget);
+
+    if (!firstCh || !beforeCh || firstCh.id === beforeCh.id) {
+      return {
+        intent: 'reorder_chapters',
+        targetDates: [],
+        dateRange: null,
+        basePlanVersionId: currentHead.id,
+        factRevision: null,
+        needsClarification: true,
+        clarificationQuestion:
+          'Which two CE chapters or subjects would you like to reorder (for example, "Put Engineering Mechanics before Elasticity and principal stresses")?',
+        alreadyFree: false,
+        missingPlan: false,
+        readOnlySimulation: false,
+        singleOptionReason: null,
+        deterministicSummary: null,
+        deterministicRecommendation: null,
+        undoAction: null,
+        selectedOptionPreview: null,
+        chapterId: null,
+        options: [],
+        compactContext: {
+          asOfDate,
+          intent: 'reorder_chapters',
+          firstTarget,
+          beforeTarget,
+        },
+        contextRefs: { asOfDate },
+      };
+    }
+
+    const snapshot = await this.planningRepo.loadPlanSnapshot(currentHead);
+    const factRevision = this.planningService.computeFactRevision(snapshot);
+
+    const isChapterStudyMilestone = (code: string, chCode: string) =>
+      code.startsWith(`${chCode}-`) && !code.endsWith('-R');
+
+    const schedByMilestoneId = new Map(
+      snapshot.schedules.map((s) => [s.milestoneId, s]),
+    );
+    const firstMs = snapshot.milestones
+      .filter((m) => isChapterStudyMilestone(m.code, firstCh.code))
+      .map((m) => ({ m, s: schedByMilestoneId.get(m.id)! }))
+      .filter((x) => x.s)
+      .sort((a, b) => compareDates(a.s.startDate, b.s.startDate));
+    const beforeMs = snapshot.milestones
+      .filter((m) => isChapterStudyMilestone(m.code, beforeCh.code))
+      .map((m) => ({ m, s: schedByMilestoneId.get(m.id)! }))
+      .filter((x) => x.s)
+      .sort((a, b) => compareDates(a.s.startDate, b.s.startDate));
+
+    const alreadyOrdered =
+      firstMs.length > 0 &&
+      beforeMs.length > 0 &&
+      compareDates(firstMs[0].s.startDate, beforeMs[0].s.startDate) < 0;
+
+    if (alreadyOrdered) {
+      return {
+        intent: 'reorder_chapters',
+        targetDates: [],
+        dateRange: null,
+        basePlanVersionId: currentHead.id,
+        factRevision,
+        needsClarification: false,
+        clarificationQuestion: null,
+        alreadyFree: true,
+        missingPlan: false,
+        readOnlySimulation: false,
+        singleOptionReason: null,
+        deterministicSummary: `${firstCh.code} (${firstCh.title}) is already scheduled before ${beforeCh.code} (${beforeCh.title}).`,
+        deterministicRecommendation: 'No schedule change is needed.',
+        undoAction: null,
+        selectedOptionPreview: null,
+        chapterId: firstCh.id,
+        options: [],
+        compactContext: {
+          asOfDate,
+          intent: 'reorder_chapters',
+          alreadyOrdered: true,
+          firstChapter: firstCh.code,
+          beforeChapter: beforeCh.code,
+        },
+        contextRefs: { planVersionId: currentHead.id },
+      };
+    }
+
+    // Collect ordered study slots (date, units) occupied by both chapters
+    const slots: Array<{ date: LocalDate; units: number }> = [];
+    for (const item of [...beforeMs, ...firstMs]) {
+      const alloc = (item.s.allocatedDays ?? {}) as Record<string, number>;
+      for (const [d, u] of Object.entries(alloc).sort(([a], [b]) =>
+        compareDates(a, b),
+      )) {
+        if (u > 0) slots.push({ date: d, units: u });
+      }
+    }
+    slots.sort((a, b) => compareDates(a.date, b.date));
+
+    const updatedSchedMap = new Map<
+      string,
+      {
+        startDate: LocalDate;
+        dueDate: LocalDate;
+        allocatedDays: Record<string, number>;
+      }
+    >();
+    let slotIdx = 0;
+    let slotRem = slots[0]?.units ?? 0;
+
+    for (const item of [...firstMs, ...beforeMs]) {
+      let need = Number(item.s.remainingEstimateDays || item.s.originalEstimateDays);
+      if (need <= 0) need = Number(item.s.originalEstimateDays);
+      const alloc: Record<string, number> = {};
+      const usedDates: LocalDate[] = [];
+      while (need > 1e-6 && slotIdx < slots.length) {
+        const cur = slots[slotIdx];
+        const take = Math.min(need, slotRem);
+        if (take > 1e-6) {
+          alloc[cur.date] = Number(((alloc[cur.date] ?? 0) + take).toFixed(2));
+          usedDates.push(cur.date);
+          need -= take;
+          slotRem -= take;
+        }
+        if (slotRem <= 1e-6) {
+          slotIdx++;
+          slotRem = slots[slotIdx]?.units ?? 0;
+        }
+      }
+      if (usedDates.length > 0) {
+        updatedSchedMap.set(item.m.id, {
+          startDate: usedDates[0],
+          dueDate: usedDates[usedDates.length - 1],
+          allocatedDays: alloc,
+        });
+      }
+    }
+
+    const movedMilestones: HagenOptionSummary['movedMilestones'] = [];
+    const outputMilestones: SchedulerOutput['milestones'] = snapshot.milestones
+      .filter((m) => schedByMilestoneId.has(m.id))
+      .map((m) => {
+        const oldS = schedByMilestoneId.get(m.id)!;
+        const nextS = updatedSchedMap.get(m.id);
+        if (
+          nextS &&
+          (nextS.startDate !== oldS.startDate || nextS.dueDate !== oldS.dueDate)
+        ) {
+          movedMilestones.push({
+            code: m.code,
+            fromStart: oldS.startDate,
+            fromDue: oldS.dueDate,
+            toStart: nextS.startDate,
+            toDue: nextS.dueDate,
+          });
+        }
+        return {
+          milestoneId: m.id,
+          code: m.code,
+          startDate: nextS?.startDate ?? oldS.startDate,
+          dueDate: nextS?.dueDate ?? oldS.dueDate,
+          remainingEstimateDays: Number(oldS.remainingEstimateDays),
+          allocatedDays:
+            nextS?.allocatedDays ??
+            ((oldS.allocatedDays ?? {}) as Record<string, number>),
+          moved: Boolean(
+            nextS &&
+              (nextS.startDate !== oldS.startDate ||
+                nextS.dueDate !== oldS.dueDate),
+          ),
+        };
+      });
+
+    const totalBuffer = snapshot.capacities.filter(
+      (d) => d.purpose === 'contingency' && !d.consumedAsContingency,
+    ).length;
+
+    const schedulerOutput: SchedulerOutput = {
+      ok: true,
+      milestones: outputMilestones,
+      bufferDaysConsumed: 0,
+      remainingBufferDays: totalBuffer,
+      consumedContingencyDates: [],
+      conflicts: [],
+    };
+
+    const options: HagenOptionSummary[] = [
+      {
+        optionId: 'opt_reorder',
+        label: `Schedule ${firstCh.code} (${firstCh.title}) before ${beforeCh.code} (${beforeCh.title})`,
+        kind: 'apply_schedule',
+        datesFreed: [],
+        bufferDaysConsumed: 0,
+        remainingBufferDays: totalBuffer,
+        protectedConflicts: [],
+        movedMilestones,
+        schedulerOutput,
+      },
+      {
+        optionId: 'opt_keep_current',
+        label: 'Keep current plan unchanged',
+        kind: 'keep_current',
+        datesFreed: [],
+        bufferDaysConsumed: 0,
+        remainingBufferDays: totalBuffer,
+        protectedConflicts: [],
+        movedMilestones: [],
+      },
+    ];
+
+    return {
+      intent: 'reorder_chapters',
+      targetDates: [],
+      dateRange: null,
+      basePlanVersionId: currentHead.id,
+      factRevision,
+      needsClarification: false,
+      clarificationQuestion: null,
+      alreadyFree: false,
+      missingPlan: false,
+      readOnlySimulation: false,
+      singleOptionReason: null,
+      deterministicSummary: `Prepared a reorder placing ${firstCh.code} (${firstCh.title}) before ${beforeCh.code} (${beforeCh.title}) within the same study window.`,
+      deterministicRecommendation:
+        'Review the moved milestone dates below and approve if you want to apply.',
+      undoAction: null,
+      selectedOptionPreview: null,
+      chapterId: firstCh.id,
+      options,
+      compactContext: {
+        asOfDate,
+        intent: 'reorder_chapters',
+        firstChapter: { code: firstCh.code, title: firstCh.title },
+        beforeChapter: { code: beforeCh.code, title: beforeCh.title },
+        movedMilestones,
+        memories,
+      },
+      contextRefs: {
+        planVersionId: currentHead.id,
+        firstChapterId: firstCh.id,
+        beforeChapterId: beforeCh.id,
+      },
+    };
+  }
+
+  private async evaluateGeneralAdviceIntent(
+    originalRequest: string,
+    asOfDate: LocalDate,
+    memories: Array<{ kind: string; scope: string; content: string }>,
+    memoryIds: string[],
+  ): Promise<EvaluatedHagenContext> {
+    const [briefing, ceHome, calendar] = await Promise.all([
+      this.weeklyReviewService.getWeeklyBriefing({ privacy: false }),
+      this.ceService.getHomeReadModel(),
+      this.planningService
+        .getCalendar({
+          from: asOfDate,
+          to: addDays(asOfDate, 13),
+          privacy: false,
+        })
+        .catch(() => null),
+    ]);
+
+    return {
+      intent: 'general_advice',
+      targetDates: [],
+      dateRange: null,
+      basePlanVersionId: null,
+      factRevision: null,
+      needsClarification: false,
+      clarificationQuestion: null,
+      alreadyFree: false,
+      missingPlan: false,
+      readOnlySimulation: false,
+      singleOptionReason: null,
+      deterministicSummary: null,
+      deterministicRecommendation: null,
+      undoAction: null,
+      selectedOptionPreview: null,
+      chapterId: ceHome.currentChapter?.id ?? null,
+      options: [],
+      compactContext: {
+        asOfDate,
+        intent: 'general_advice',
+        question: originalRequest,
+        ceCurrentChapter: ceHome.currentChapter,
+        ceVerdict: briefing.ce.verdict,
+        placementSummary: briefing.placement,
+        upcomingDays: (calendar?.days ?? []).map((d) => ({
+          date: d.date,
+          purpose: d.purpose,
+          usedUnits: d.usedUnits,
+          capacityUnits: d.capacityUnits,
+          items: d.items.map((i) => `${i.code}: ${i.title}`),
+        })),
+        memories,
+      },
+      contextRefs: {
+        asOfDate,
+        memoryIds,
+      },
     };
   }
 }
