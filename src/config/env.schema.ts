@@ -20,7 +20,7 @@ export const envSchema = z.object({
   LOGIN_THROTTLE_TTL_MS: z.coerce.number().int().min(1000).default(60000),
   GEMINI_API_KEY: z.string().optional(),
   GEMINI_CLI_PATH: z.string().min(1).default('gemini'),
-  GEMINI_MODEL: z.string().min(1).default('gemini-2.5-flash'),
+  GEMINI_MODEL: z.string().min(1).default('gemini-2.5-flash-lite'),
   GEMINI_TIMEOUT_MS: z.coerce.number().int().min(1000).default(15000),
   HAGEN_RETRY_BASE_MS: z.coerce.number().int().min(100).default(2000),
   HAGEN_LEASE_MS: z.coerce.number().int().min(500).default(10000),
