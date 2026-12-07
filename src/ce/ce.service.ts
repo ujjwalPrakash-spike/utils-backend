@@ -3,9 +3,11 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import * as crypto from 'node:crypto';
 import { and, eq, inArray } from 'drizzle-orm';
+import { ClockService } from '../common/clock.service';
 import {
   assessmentResults,
   ceAssignments,
@@ -52,6 +54,7 @@ export class CeService {
     private readonly repo: CeRepository,
     private readonly planningService: PlanningService,
     private readonly planningRepo: PlanningRepository,
+    @Optional() private readonly clock?: ClockService,
   ) {}
 
   async createChapter(input: CreateChapterInput) {
@@ -213,14 +216,21 @@ export class CeService {
       revisionsByChapter.set(r.chapterId, list);
     }
 
-    return chapters.map((ch) =>
-      this.formatChapterSummary(
-        ch,
-        assignmentsByChapter.get(ch.id) ?? [],
-        revisionsByChapter.get(ch.id) ?? [],
-        scheduleMap,
-      ),
-    );
+    return chapters
+      .map((ch) =>
+        this.formatChapterSummary(
+          ch,
+          assignmentsByChapter.get(ch.id) ?? [],
+          revisionsByChapter.get(ch.id) ?? [],
+          scheduleMap,
+        ),
+      )
+      .sort((a, b) => {
+        const startA = a.approvedStartDate ?? '9999-12-31';
+        const startB = b.approvedStartDate ?? '9999-12-31';
+        if (startA !== startB) return startA.localeCompare(startB);
+        return a.chapterOrder - b.chapterOrder;
+      });
   }
 
   async getChapterDetail(chapterId: string) {
@@ -436,6 +446,10 @@ export class CeService {
     if (a.completedCount >= a.targetCount) {
       return null;
     }
+    // Whole-chapter sets (targetCount <= 1) must not synthesize Q1/L1 without an explicit bookmark
+    if (a.targetCount <= 1) {
+      return a.bookmark ?? null;
+    }
     const nextNum = a.completedCount + 1;
     if (a.kind === 'workbook' || a.kind === 'pyq') {
       return `Q${nextNum}`;
@@ -466,6 +480,20 @@ export class CeService {
     const incomplete = passAssignments.find(
       (a) => a.completedCount < a.targetCount,
     );
+    const hasStarted =
+      Boolean(ch.firstPassCompletedOn) ||
+      passAssignments.some((a) => a.completedCount > 0) ||
+      ch.manualConfidence != null;
+
+    const startDates = [
+      ...(chapterSched?.startDate ? [chapterSched.startDate] : []),
+      ...passAssignments
+        .map((a) =>
+          a.milestoneId ? scheduleMap.get(a.milestoneId)?.startDate : undefined,
+        )
+        .filter((d): d is string => Boolean(d)),
+    ].sort();
+    const approvedStartDate = startDates[0] ?? null;
 
     let nextAction = 'Add chapter resources';
     if (ch.firstPassCompletedOn) {
@@ -479,10 +507,14 @@ export class CeService {
         nextAction = 'First pass complete';
       }
     } else if (incomplete) {
-      const nextItem = this.computeNextSequentialItem(incomplete);
-      nextAction = nextItem
-        ? `${incomplete.resourceName}: ${nextItem}`
-        : `Continue ${incomplete.resourceName}`;
+      if (!hasStarted) {
+        nextAction = 'Start chapter';
+      } else {
+        const nextItem = this.computeNextSequentialItem(incomplete);
+        nextAction = nextItem
+          ? `${incomplete.resourceName}: ${nextItem}`
+          : `Continue ${incomplete.resourceName}`;
+      }
     } else if (passAssignments.length > 0) {
       nextAction = 'Confirm first-pass completion';
     }
@@ -498,10 +530,12 @@ export class CeService {
       sourceReference: ch.sourceReference,
       isVerifiedCurriculum: ch.isVerifiedCurriculum,
       milestoneId: ch.milestoneId,
+      approvedStartDate,
       approvedDeadline: chapterSched?.dueDate ?? null,
       currentPass: ch.currentPass,
       firstPassCompletedOn: ch.firstPassCompletedOn,
       manualConfidence: ch.manualConfidence,
+      hasStarted,
       nextAction,
       pendingRevisionCount: revisions.filter((r) => r.status === 'pending')
         .length,
@@ -1222,13 +1256,47 @@ export class CeService {
   }
 
   async getHomeReadModel() {
-    const [chapters, readiness] = await Promise.all([
+    const [chapters, readiness, sessionRows] = await Promise.all([
       this.listChapters(),
       this.getReadinessLevels(),
+      this.repo.db
+        .select({ chapterId: ceSessions.chapterId })
+        .from(ceSessions),
     ]);
 
+    const chaptersWithSessions = new Set(sessionRows.map((s) => s.chapterId));
+    const todayKolkata = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(this.clock?.now() ?? new Date());
+
+    const incompleteChapters = chapters.filter((c) => !c.firstPassCompletedOn);
+    const inProgressChapter = incompleteChapters.find(
+      (c) => c.hasStarted || chaptersWithSessions.has(c.id),
+    );
+    const activeScheduledChapter = incompleteChapters.find(
+      (c) => !c.approvedStartDate || c.approvedStartDate <= todayKolkata,
+    );
+    const futureChapter = incompleteChapters.find(
+      (c) => c.approvedStartDate && c.approvedStartDate > todayKolkata,
+    );
+
     const currentChapter =
-      chapters.find((c) => !c.firstPassCompletedOn) ?? chapters[0] ?? null;
+      inProgressChapter ??
+      activeScheduledChapter ??
+      futureChapter ??
+      chapters[0] ??
+      null;
+
+    const isUpNext = Boolean(
+      currentChapter &&
+        !inProgressChapter &&
+        !activeScheduledChapter &&
+        currentChapter.approvedStartDate &&
+        currentChapter.approvedStartDate > todayKolkata,
+    );
 
     return {
       currentChapter: currentChapter
@@ -1237,7 +1305,12 @@ export class CeService {
             code: currentChapter.code,
             title: currentChapter.title,
             subject: currentChapter.subject,
+            approvedStartDate: currentChapter.approvedStartDate,
             approvedDeadline: currentChapter.approvedDeadline,
+            isUpNext,
+            hasStarted:
+              currentChapter.hasStarted ||
+              chaptersWithSessions.has(currentChapter.id),
             nextAction: currentChapter.nextAction,
             manualConfidence: currentChapter.manualConfidence,
           }
