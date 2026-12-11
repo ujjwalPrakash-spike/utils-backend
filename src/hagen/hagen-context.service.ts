@@ -1312,6 +1312,7 @@ export class HagenContextService {
       code: c.code,
       subject: c.subject,
       title: c.title,
+      scope: c.syllabusScope,
       start: c.approvedStartDate ?? null,
       due: c.approvedDeadline ?? null,
     }));
@@ -1410,7 +1411,12 @@ export class HagenContextService {
   }
 
   private resolveChapterByQuery<
-    T extends { code: string; subject: string; title: string },
+    T extends {
+      code: string;
+      subject: string;
+      title: string;
+      syllabusScope?: string | null;
+    },
   >(chapters: T[], rawQuery: string | null): T | null {
     if (!rawQuery) return null;
     let q = rawQuery.toLowerCase().replace(/\btopics?\b|\bchapters?\b/g, '').trim();
@@ -1432,6 +1438,7 @@ export class HagenContextService {
       chapters.find((c) => c.code.toLowerCase() === q) ??
       chapters.find((c) => c.title.toLowerCase().includes(q)) ??
       chapters.find((c) => c.subject.toLowerCase().includes(q)) ??
+      chapters.find((c) => (c.syllabusScope ?? '').toLowerCase().includes(q)) ??
       null
     );
   }
