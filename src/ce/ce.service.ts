@@ -948,6 +948,7 @@ export class CeService {
   async confirmFirstPassCompletion(
     chapterId: string,
     input: ConfirmChapterCompletionInput,
+    options: { enqueueHagenRun?: boolean } = {},
   ) {
     return this.repo.db.transaction(async (tx) => {
       const [chapter] = await tx
@@ -1146,20 +1147,23 @@ export class CeService {
         .returning();
 
       const hagenClientReqId = `ce-complete-hagen:${chapter.id}:pass:${chapter.currentPass}`;
-      const insertedHagenRuns = await tx
-        .insert(hagenRuns)
-        .values({
-          trigger: 'chapter_completed',
-          originalRequest: `Chapter first-pass completed: ${chapter.code}`,
-          preparedRequest: { chapterId: chapter.id },
-          contextCutoff: input.actualDate,
-          inputVersion: currentVersion.versionNumber,
-          status: 'queued',
-          lastStep: 'accepted',
-          clientRequestId: hagenClientReqId,
-        })
-        .onConflictDoNothing({ target: hagenRuns.clientRequestId })
-        .returning({ id: hagenRuns.id });
+      const insertedHagenRuns =
+        options.enqueueHagenRun === false
+          ? []
+          : await tx
+              .insert(hagenRuns)
+              .values({
+                trigger: 'chapter_completed',
+                originalRequest: `Chapter first-pass completed: ${chapter.code}`,
+                preparedRequest: { chapterId: chapter.id },
+                contextCutoff: input.actualDate,
+                inputVersion: currentVersion.versionNumber,
+                status: 'queued',
+                lastStep: 'accepted',
+                clientRequestId: hagenClientReqId,
+              })
+              .onConflictDoNothing({ target: hagenRuns.clientRequestId })
+              .returning({ id: hagenRuns.id });
 
       await this.planningRepo.appendChangeEvent(tx, {
         entityType: 'ce_chapter',

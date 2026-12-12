@@ -5,7 +5,7 @@ import { PlanningModule } from '../planning/planning.module';
 import { SocialModule } from '../social/social.module';
 import { WeeklyReviewModule } from '../weekly-review/weekly-review.module';
 import { GEMINI_ADAPTER, SdkGeminiAdapter } from './gemini.adapter';
-import { HagenContextService } from './hagen-context.service';
+import { HagenTools } from './hagen-tools';
 import { HagenMemoryService } from './hagen-memory.service';
 import { HagenController } from './hagen.controller';
 import { HagenService } from './hagen.service';
@@ -21,13 +21,13 @@ import { HagenService } from './hagen.service';
   controllers: [HagenController],
   providers: [
     HagenMemoryService,
-    HagenContextService,
+    HagenTools,
     HagenService,
     {
       provide: GEMINI_ADAPTER,
       useClass: SdkGeminiAdapter,
     },
   ],
-  exports: [HagenService, HagenMemoryService, HagenContextService],
+  exports: [HagenService, HagenMemoryService],
 })
 export class HagenModule {}

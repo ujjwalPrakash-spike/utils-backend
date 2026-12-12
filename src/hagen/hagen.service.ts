@@ -2,24 +2,25 @@ import {
   BadRequestException,
   ConflictException,
   Inject,
+  HttpException,
   Injectable,
   NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
 import * as crypto from 'node:crypto';
-import { and, asc, desc, eq, inArray, lte, or, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import { and, asc, desc, eq, gt, inArray, lte, or, sql } from 'drizzle-orm';
 import { ClockService } from '../common/clock.service';
 import { AppConfigService } from '../config/app-config.service';
 import { DatabaseService } from '../database/database.service';
 import {
-  ceChapters,
   ceRevisions,
   hagenMemory,
   hagenProposals,
   hagenRuns,
-  milestones,
   planVersions,
+  scheduleProposals,
   type HagenRunRecord,
 } from '../database/schema';
 import { PlanningRepository } from '../planning/planning.repository';
@@ -29,12 +30,16 @@ import {
   GeminiAdapterError,
   type GeminiAdapter,
 } from './gemini.adapter';
+import type { HagenOptionSummary } from './hagen-proposal';
 import {
-  HagenContextService,
-  type EvaluatedHagenContext,
-  type HagenOptionSummary,
-} from './hagen-context.service';
-import { buildHagenLangGraph } from './hagen.graph';
+  boundedJson,
+  latestProposal,
+  runHagenAgent,
+  type AgentCall,
+  type AgentCheckpoint,
+  type AgentExchange,
+} from './hagen.graph';
+import { HagenTools } from './hagen-tools';
 import type {
   ApproveHagenProposalInput,
   CreateHagenRunInput,
@@ -53,7 +58,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
     private readonly database: DatabaseService,
     private readonly planningRepo: PlanningRepository,
     private readonly planningService: PlanningService,
-    private readonly contextService: HagenContextService,
+    private readonly tools: HagenTools,
     private readonly config: AppConfigService,
     private readonly clock: ClockService,
     @Inject(GEMINI_ADAPTER) private readonly geminiAdapter: GeminiAdapter,
@@ -75,17 +80,16 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
   }
 
   async createRun(input: CreateHagenRunInput) {
-    if (input.clientRequestId) {
-      const [existing] = await this.database.db
-        .select()
+    if (input.parentRunId) {
+      const [parent] = await this.database.db
+        .select({ id: hagenRuns.id })
         .from(hagenRuns)
-        .where(eq(hagenRuns.clientRequestId, input.clientRequestId))
-        .limit(1);
-      if (existing) {
-        return { idempotent: true, run: existing };
-      }
+        .where(eq(hagenRuns.id, input.parentRunId));
+      if (!parent)
+        throw new NotFoundException(
+          'The parent conversation turn was not found.',
+        );
     }
-
     const currentVersion = await this.planningRepo.findCurrentPlanVersion();
     const asOfDate = this.clock.todayKolkata();
 
@@ -105,7 +109,30 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         lastStep: 'accepted',
         clientRequestId: input.clientRequestId ?? null,
       })
+      .onConflictDoNothing({ target: hagenRuns.clientRequestId })
       .returning();
+
+    if (!run) {
+      const [existing] = await this.database.db
+        .select()
+        .from(hagenRuns)
+        .where(eq(hagenRuns.clientRequestId, input.clientRequestId!))
+        .limit(1);
+      if (
+        existing.originalRequest !== input.originalRequest ||
+        existing.trigger !== input.trigger ||
+        existing.parentRunId !== (input.parentRunId ?? null) ||
+        JSON.stringify(existing.preparedRequest?.targetDates ?? null) !==
+          JSON.stringify(input.targetDates ?? null) ||
+        (existing.preparedRequest?.chapterId ?? null) !==
+          (input.chapterId ?? null)
+      ) {
+        throw new ConflictException(
+          'This request ID belongs to a different Hagen request.',
+        );
+      }
+      return { idempotent: true, ...(await this.getRunStatus(existing.id)) };
+    }
 
     if (input.runInline) {
       await this.tickWorker();
@@ -113,7 +140,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       return { idempotent: false, ...refreshed };
     }
 
-    return { idempotent: false, run };
+    return { idempotent: false, ...(await this.getRunStatus(run.id)) };
   }
 
   async getRunStatus(runId: string) {
@@ -132,6 +159,8 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       .where(eq(hagenProposals.sourceRunId, run.id))
       .orderBy(desc(hagenProposals.createdAt));
 
+    const checkpoint = run.contextRefs?.agent as AgentCheckpoint | undefined;
+    const verified = checkpoint && this.executionSummary(checkpoint);
     return {
       run: {
         id: run.id,
@@ -149,7 +178,14 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         sanitizedError: run.sanitizedError,
         model: run.model,
         tokenUsage: run.tokenUsage,
-        validatedOutput: run.validatedOutput,
+        validatedOutput:
+          run.validatedOutput ??
+          (checkpoint
+            ? {
+                receipts: this.receipts(checkpoint),
+                summary: verified?.length ? verified.join(' ') : undefined,
+              }
+            : null),
         createdAt: run.createdAt,
         updatedAt: run.updatedAt,
       },
@@ -188,9 +224,9 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       if (!exists) {
         throw new NotFoundException(`Hagen run "${runId}" not found.`);
       }
-      return exists;
+      return this.getRunStatus(runId);
     }
-    return updated;
+    return this.getRunStatus(runId);
   }
 
   async resumeCredentialPausedRun(runId: string) {
@@ -213,7 +249,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         `Paused credential run "${runId}" not found.`,
       );
     }
-    return updated;
+    return this.getRunStatus(runId);
   }
 
   async getProposal(proposalId: string) {
@@ -229,155 +265,265 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
   }
 
   async approveProposal(proposalId: string, input: ApproveHagenProposalInput) {
-    const [proposal] = await this.database.db
-      .select()
-      .from(hagenProposals)
-      .where(eq(hagenProposals.id, proposalId))
-      .limit(1);
-    if (!proposal) {
-      throw new NotFoundException(`Hagen proposal "${proposalId}" not found.`);
-    }
-
-    const options = proposal.options as unknown as HagenOptionSummary[];
-    const selected = options.find((o) => o.optionId === input.optionId);
-    if (!selected) {
-      throw new BadRequestException(
-        `Option "${input.optionId}" not found on proposal "${proposalId}".`,
-      );
-    }
-
-    if (selected.kind === 'keep_current') {
-      const [updated] = await this.database.db
-        .update(hagenProposals)
-        .set({
-          status: 'dismissed',
-          selectedOptionId: selected.optionId,
-          updatedAt: this.clock.now(),
-        })
-        .where(eq(hagenProposals.id, proposal.id))
-        .returning();
-      return { idempotent: false, proposal: updated, plan: null };
-    }
-
-    // Structured-event path: reuse PlanningService.approveProposal
-    if (proposal.scheduleProposalId) {
-      const res = await this.planningService.approveProposal(
-        proposal.scheduleProposalId,
-        {
-          idempotencyKey: input.idempotencyKey,
-          approvalReason: input.approvalReason,
-        },
-      );
-      await this.database.db
-        .update(hagenProposals)
-        .set({
-          status: 'applied',
-          selectedOptionId: selected.optionId,
-          appliedPlanVersionId: res.plan.version.id,
-          updatedAt: this.clock.now(),
-        })
-        .where(eq(hagenProposals.id, proposal.id));
-      return { ...res, proposalId: proposal.id };
-    }
-
-    // Free-text schedule option: apply transactionally with idempotency & factRevision check
     const approvalInputHash = this.hashObject({
       proposalId,
       optionId: input.optionId,
       approvalReason: input.approvalReason,
     });
-
-    return this.database.db.transaction(async (tx) => {
-      const [lockedProposal] = await tx
+    const result = await this.database.inTransaction(async (tx) => {
+      const [proposal] = await tx
         .select()
         .from(hagenProposals)
-        .where(eq(hagenProposals.id, proposal.id))
+        .where(eq(hagenProposals.id, proposalId))
         .for('update');
+      if (!proposal) throw new NotFoundException('Hagen proposal not found.');
+      const selected = (
+        proposal.options as unknown as HagenOptionSummary[]
+      ).find((option) => option.optionId === input.optionId);
+      if (!selected)
+        throw new BadRequestException('Option was not found on the proposal.');
 
-      if (lockedProposal.status === 'applied') {
-        const [existingRun] = await tx
-          .select()
-          .from(hagenRuns)
-          .where(eq(hagenRuns.id, lockedProposal.sourceRunId))
-          .limit(1);
-        const existingKey =
-          existingRun?.validatedOutput?.approvalIdempotencyKey;
-        const existingHash = existingRun?.validatedOutput?.approvalInputHash;
-        if (existingKey === input.idempotencyKey) {
-          if (existingHash !== approvalInputHash) {
-            throw new ConflictException(
-              'Approval idempotencyKey was already used with different input.',
-            );
-          }
-          const [appliedVer] = await tx
-            .select()
-            .from(planVersions)
-            .where(eq(planVersions.id, lockedProposal.appliedPlanVersionId!))
-            .limit(1);
-          const snap = await this.planningRepo.loadPlanSnapshot(appliedVer, tx);
-          return {
-            idempotent: true,
-            proposalId: lockedProposal.id,
-            plan: snap,
-          };
-        }
-        throw new ConflictException('Hagen proposal has already been applied.');
-      }
-
-      if (lockedProposal.status !== 'pending') {
-        throw new ConflictException(
-          `Hagen proposal cannot be approved in status "${lockedProposal.status}".`,
-        );
-      }
-
-      const [baseVer] = await tx
+      const [run] = await tx
         .select()
-        .from(planVersions)
-        .where(eq(planVersions.id, lockedProposal.basePlanVersionId))
-        .for('update');
-      const [currentHead] = await tx
+        .from(hagenRuns)
+        .where(eq(hagenRuns.id, proposal.sourceRunId));
+      const prior = run?.validatedOutput;
+      if (proposal.status === 'dismissed' || proposal.status === 'applied') {
+        if (
+          prior?.approvalIdempotencyKey !== input.idempotencyKey ||
+          prior?.approvalInputHash !== approvalInputHash
+        ) {
+          throw new ConflictException(
+            `Hagen proposal has already been ${proposal.status}.`,
+          );
+        }
+        const [version] = proposal.appliedPlanVersionId
+          ? await tx
+              .select()
+              .from(planVersions)
+              .where(eq(planVersions.id, proposal.appliedPlanVersionId))
+          : [];
+        return {
+          idempotent: true,
+          proposalId,
+          proposal,
+          plan: version
+            ? await this.planningRepo.loadPlanSnapshot(version, tx)
+            : null,
+          receipt: prior.approvalReceipt,
+        };
+      }
+      if (proposal.status !== 'pending')
+        throw new ConflictException(`Proposal is ${proposal.status}.`);
+
+      const save = async (
+        after: typeof proposal,
+        plan: Awaited<
+          ReturnType<PlanningRepository['loadPlanSnapshot']>
+        > | null,
+        beforePlan: unknown,
+      ) => {
+        const [stored] = await tx
+          .select()
+          .from(hagenProposals)
+          .where(eq(hagenProposals.id, proposalId));
+        if (
+          stored.status !== after.status ||
+          stored.selectedOptionId !== after.selectedOptionId ||
+          stored.appliedPlanVersionId !== after.appliedPlanVersionId ||
+          (plan && !plan.version.isCurrent)
+        ) {
+          throw new Error('Proposal approval verification failed.');
+        }
+        const receipt = {
+          operation: plan ? 'approve_schedule' : 'dismiss_schedule',
+          affectedRecords: [
+            {
+              table: 'hagen_proposals',
+              id: proposalId,
+              previous: proposal,
+              updated: stored,
+            },
+            ...(plan
+              ? [
+                  {
+                    table: 'plan_versions',
+                    id: plan.version.id,
+                    previous: beforePlan,
+                    updated: {
+                      version: plan.version,
+                      schedules: plan.schedules,
+                      capacities: plan.capacities,
+                    },
+                  },
+                ]
+              : []),
+          ],
+          validation: 'verified',
+          transaction: 'committed',
+        };
+        await tx
+          .update(hagenRuns)
+          .set({
+            validatedOutput: {
+              ...prior,
+              approvalIdempotencyKey: input.idempotencyKey,
+              approvalInputHash,
+              approvalReceipt: receipt,
+            },
+            updatedAt: this.clock.now(),
+          })
+          .where(eq(hagenRuns.id, proposal.sourceRunId));
+        return {
+          idempotent: false,
+          proposalId,
+          proposal: stored,
+          plan,
+          receipt,
+        };
+      };
+
+      if (selected.kind === 'keep_current') {
+        const [dismissed] = await tx
+          .update(hagenProposals)
+          .set({
+            status: 'dismissed',
+            selectedOptionId: selected.optionId,
+            updatedAt: this.clock.now(),
+          })
+          .where(eq(hagenProposals.id, proposalId))
+          .returning();
+        return save(dismissed, null, null);
+      }
+
+      // Match PlanningService's lock order on shared revision proposals.
+      if (proposal.scheduleProposalId) {
+        await tx
+          .select({ id: scheduleProposals.id })
+          .from(scheduleProposals)
+          .where(eq(scheduleProposals.id, proposal.scheduleProposalId))
+          .for('update');
+      }
+      const [head] = await tx
         .select()
         .from(planVersions)
         .where(eq(planVersions.isCurrent, true))
         .for('update');
+      const snapshot =
+        head && (await this.planningRepo.loadPlanSnapshot(head, tx));
 
-      if (!currentHead || !baseVer || !baseVer.isCurrent) {
-        await tx
-          .update(hagenProposals)
-          .set({ status: 'stale', updatedAt: this.clock.now() })
-          .where(eq(hagenProposals.id, lockedProposal.id));
-        throw new ConflictException(
-          'Hagen proposal is stale because a newer plan version is active.',
-        );
-      }
-
-      const snapshot = await this.planningRepo.loadPlanSnapshot(
-        currentHead,
-        tx,
-      );
-      const currentFactRevision =
-        this.planningService.computeFactRevision(snapshot);
-      if (currentFactRevision !== lockedProposal.factRevision) {
-        await tx
-          .update(hagenProposals)
-          .set({ status: 'stale', updatedAt: this.clock.now() })
-          .where(eq(hagenProposals.id, lockedProposal.id));
-        throw new ConflictException(
-          'Hagen proposal is stale because plan facts changed.',
-        );
-      }
-
-      const output = selected.schedulerOutput!;
-      const newVersion =
-        await this.planningService.commitApprovedPlanVersionInTx(tx, {
-          currentHead,
-          snapshot,
-          output,
-          approvalReason: input.approvalReason,
-          freedDates: selected.datesFreed,
+      const datesElapsed =
+        selected.datesFreed.some((date) => date < this.clock.todayKolkata()) ||
+        selected.schedulerOutput?.milestones.some((milestone) => {
+          const old = snapshot?.schedules.find(
+            (schedule) => schedule.milestoneId === milestone.milestoneId,
+          );
+          return Object.entries(milestone.allocatedDays).some(
+            ([date, units]) =>
+              date < this.clock.todayKolkata() &&
+              units !== (old?.allocatedDays?.[date] ?? 0),
+          );
         });
+      if (
+        !head ||
+        !snapshot ||
+        datesElapsed ||
+        head.id !== proposal.basePlanVersionId ||
+        this.planningService.computeFactRevision(snapshot) !==
+          proposal.factRevision
+      ) {
+        await tx
+          .update(hagenProposals)
+          .set({ status: 'stale', updatedAt: this.clock.now() })
+          .where(eq(hagenProposals.id, proposalId));
+        return { stale: true as const };
+      }
 
-      await tx
+      let newVersion = head;
+      if (proposal.scheduleProposalId) {
+        const approved = await this.planningService
+          .approveProposal(proposal.scheduleProposalId, {
+            idempotencyKey: input.idempotencyKey,
+            approvalReason: input.approvalReason,
+          })
+          .catch(async (error) => {
+            if (!(error instanceof ConflictException)) throw error;
+            await tx
+              .update(hagenProposals)
+              .set({ status: 'stale', updatedAt: this.clock.now() })
+              .where(eq(hagenProposals.id, proposalId));
+            return null;
+          });
+        if (!approved) return { stale: true as const };
+        const [created] = await tx
+          .select()
+          .from(planVersions)
+          .where(eq(planVersions.id, approved.plan.version.id));
+        if (!created)
+          throw new Error('Approved revision version was not found.');
+        newVersion = created;
+      } else {
+        const output = selected.schedulerOutput;
+        if (!output?.ok)
+          throw new BadRequestException(
+            'This option has no validated schedule.',
+          );
+        newVersion = await this.planningService.commitApprovedPlanVersionInTx(
+          tx,
+          {
+            currentHead: head,
+            snapshot,
+            output,
+            approvalReason: input.approvalReason,
+            freedDates: selected.datesFreed,
+          },
+        );
+        await this.planningRepo.appendChangeEvent(tx, {
+          entityType: 'plan_version',
+          entityId: newVersion.id,
+          action: 'schedule_approved',
+          proposalId,
+          beforePayload: { versionNumber: head.versionNumber },
+          afterPayload: {
+            versionNumber: newVersion.versionNumber,
+            datesFreed: selected.datesFreed,
+          },
+          reason: input.approvalReason,
+        });
+      }
+      const plan = await this.planningRepo.loadPlanSnapshot(newVersion, tx);
+      if (selected.schedulerOutput) {
+        const byMilestone = new Map(
+          plan.schedules.map((row) => [row.milestoneId, row]),
+        );
+        const verified = selected.schedulerOutput.milestones.every(
+          (expected) => {
+            const stored = byMilestone.get(expected.milestoneId);
+            return (
+              stored?.dueDate === expected.dueDate &&
+              stored.startDate === expected.startDate &&
+              Number(stored.remainingEstimateDays) ===
+                expected.remainingEstimateDays &&
+              this.hashObject(stored.allocatedDays) ===
+                this.hashObject(expected.allocatedDays)
+            );
+          },
+        );
+        if (
+          !verified ||
+          !selected.datesFreed.every(
+            (date) =>
+              !plan.capacities.some(
+                (row) => row.date === date && Number(row.capacityUnits) !== 0,
+              ),
+          )
+        ) {
+          throw new Error(
+            'Applied schedule differs from the approved schedule.',
+          );
+        }
+      }
+      const [applied] = await tx
         .update(hagenProposals)
         .set({
           status: 'applied',
@@ -385,35 +531,19 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           appliedPlanVersionId: newVersion.id,
           updatedAt: this.clock.now(),
         })
-        .where(eq(hagenProposals.id, lockedProposal.id));
-
-      await tx
-        .update(hagenRuns)
-        .set({
-          validatedOutput: sql`COALESCE(${hagenRuns.validatedOutput}, '{}'::jsonb) || ${JSON.stringify({ approvalIdempotencyKey: input.idempotencyKey, approvalInputHash })}::jsonb`,
-        })
-        .where(eq(hagenRuns.id, lockedProposal.sourceRunId));
-
-      await this.planningRepo.appendChangeEvent(tx, {
-        entityType: 'plan_version',
-        entityId: newVersion.id,
-        action: 'schedule_approved',
-        proposalId: lockedProposal.id,
-        beforePayload: { versionNumber: currentHead.versionNumber },
-        afterPayload: {
-          versionNumber: newVersion.versionNumber,
-          datesFreed: selected.datesFreed,
-        },
-        reason: input.approvalReason,
+        .where(eq(hagenProposals.id, proposalId))
+        .returning();
+      return save(applied, plan, {
+        version: snapshot.version,
+        schedules: snapshot.schedules,
+        capacities: snapshot.capacities,
       });
-
-      const nextSnap = await this.planningRepo.loadPlanSnapshot(newVersion, tx);
-      return {
-        idempotent: false,
-        proposalId: lockedProposal.id,
-        plan: nextSnap,
-      };
     });
+    if ('stale' in result)
+      throw new ConflictException(
+        'Plan facts changed. Ask Hagen to prepare a fresh schedule.',
+      );
+    return result;
   }
 
   /**
@@ -448,6 +578,20 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
     const leaseExpiresAt = new Date(now.getTime() + this.config.hagenLeaseMs);
 
     return this.database.db.transaction(async (tx) => {
+      if (this.config.nodeEnv !== 'test') {
+        const [cooldown] = await tx
+          .select({ nextRetryAt: hagenRuns.nextRetryAt })
+          .from(hagenRuns)
+          .where(
+            and(
+              eq(hagenRuns.status, 'retry_wait'),
+              eq(hagenRuns.errorCategory, 'rate_limit'),
+              gt(hagenRuns.nextRetryAt, now),
+            ),
+          )
+          .limit(1);
+        if (cooldown) return null;
+      }
       const candidates = await tx
         .select()
         .from(hagenRuns)
@@ -506,7 +650,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
             .orderBy(desc(ceRevisions.createdAt))
             .limit(1);
 
-          if (rev && rev.proposalId) {
+          if (rev?.status === 'pending' && rev.proposalId) {
             const currentVer = await this.planningRepo.findCurrentPlanVersion();
             const snap = currentVer
               ? await this.planningRepo.loadPlanSnapshot(currentVer)
@@ -543,90 +687,13 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
             return;
           }
         }
-      }
-
-      // Reuse saved preparation if already prepared on an earlier attempt
-      const savedPrep = run.preparedRequest as {
-        prepared?: boolean;
-        evaluated?: EvaluatedHagenContext;
-        targetDates?: string[];
-      } | null;
-
-      let evaluated: EvaluatedHagenContext;
-
-      if (savedPrep?.prepared && savedPrep.evaluated) {
-        evaluated = savedPrep.evaluated;
-      } else {
-        let inheritedDates: string[] = [];
-        let inheritedChapterId: string | null = null;
-        let inheritedProposalId: string | null = null;
-        let inheritedClarificationRequest: string | null = null;
-        if (run.parentRunId) {
-          const [parentRun] = await this.database.db
-            .select()
-            .from(hagenRuns)
-            .where(eq(hagenRuns.id, run.parentRunId))
-            .limit(1);
-          const parentPrep = parentRun?.preparedRequest as {
-            targetDates?: string[];
-            evaluated?: EvaluatedHagenContext;
-          } | null;
-          inheritedDates =
-            parentPrep?.evaluated?.targetDates ?? parentPrep?.targetDates ?? [];
-          inheritedChapterId = parentPrep?.evaluated?.chapterId ?? null;
-          if (!inheritedChapterId && parentRun?.parentRunId) {
-            const [grandParent] = await this.database.db
-              .select({ preparedRequest: hagenRuns.preparedRequest })
-              .from(hagenRuns)
-              .where(eq(hagenRuns.id, parentRun.parentRunId))
-              .limit(1);
-            const gpPrep = grandParent?.preparedRequest as {
-              evaluated?: EvaluatedHagenContext;
-            } | null;
-            inheritedChapterId = gpPrep?.evaluated?.chapterId ?? null;
-          }
-          if (parentPrep?.evaluated?.needsClarification && parentRun?.originalRequest) {
-            inheritedClarificationRequest = parentRun.originalRequest;
-          }
-          const [parentProp] = await this.database.db
-            .select({ id: hagenProposals.id })
-            .from(hagenProposals)
-            .where(eq(hagenProposals.sourceRunId, run.parentRunId))
-            .orderBy(desc(hagenProposals.createdAt))
-            .limit(1);
-          inheritedProposalId = parentProp?.id ?? null;
-        }
-
-        evaluated = await this.contextService.prepareAndEvaluateFreeText({
-          originalRequest: run.originalRequest,
-          asOfDate: run.contextCutoff,
-          inheritedDates,
-          inheritedChapterId,
-          inheritedProposalId,
-          inheritedClarificationRequest,
-          explicitDates: savedPrep?.targetDates ?? undefined,
-        });
-
-        // Persist prepared step with lease fencing before calling Gemini
-        const persisted = await this.savePreparedWithFence(
-          run.id,
-          leaseToken,
-          evaluated,
-        );
-        if (!persisted) return;
-      }
-
-      if (evaluated.needsClarification) {
         await this.publishWithFence(run.id, leaseToken, {
-          basePlanVersionId: evaluated.basePlanVersionId,
-          factRevision: evaluated.factRevision,
+          basePlanVersionId: null,
+          factRevision: null,
           scheduleProposalId: null,
           options: [],
           explanation: {
-            intent: evaluated.intent,
-            needsClarification: true,
-            clarificationQuestion: evaluated.clarificationQuestion,
-            summary: evaluated.clarificationQuestion,
+            summary: 'There is no pending revision for this chapter.',
           },
           model: 'deterministic-policy',
           tokenUsage: null,
@@ -636,192 +703,435 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         return;
       }
 
-      const graph = buildHagenLangGraph({
-        geminiAdapter: this.geminiAdapter,
-        onStep: async (step) => {
-          await this.database.db
-            .update(hagenRuns)
-            .set({ lastStep: step, updatedAt: this.clock.now() })
-            .where(
-              and(
-                eq(hagenRuns.id, run.id),
-                eq(hagenRuns.leaseToken, leaseToken),
-                eq(hagenRuns.status, 'running'),
-              ),
-            );
-        },
-      });
-
-      const finalState = await graph.invoke({
-        runId: run.id,
-        trigger: run.trigger,
-        originalRequest: run.originalRequest,
-        asOfDate: run.contextCutoff,
-        intent: evaluated.intent,
-        alreadyFree: evaluated.alreadyFree,
-        missingPlan: evaluated.missingPlan,
-        targetDates: evaluated.targetDates,
-        compactContext: evaluated.compactContext,
-        deterministicSummary: evaluated.deterministicSummary,
-        deterministicRecommendation: evaluated.deterministicRecommendation,
-        options: evaluated.options,
-        explanation: null,
-        model: null,
-        tokenUsage: null,
-        repairAttempts: run.repairAttempts,
-      });
-
-      const shouldCreateProposal =
-        !evaluated.alreadyFree &&
-        !evaluated.missingPlan &&
-        !evaluated.readOnlySimulation &&
-        !evaluated.selectedOptionPreview &&
-        evaluated.options.length > 0;
-
-      await this.publishWithFence(run.id, leaseToken, {
-        basePlanVersionId: evaluated.basePlanVersionId,
-        factRevision: evaluated.factRevision,
-        scheduleProposalId: null,
-        options: shouldCreateProposal ? evaluated.options : [],
-        explanation: {
-          ...finalState.explanation!,
-          intent: evaluated.intent,
-          missingPlan: evaluated.missingPlan,
-          readOnlySimulation: evaluated.readOnlySimulation,
-          singleOptionReason: evaluated.singleOptionReason,
-          undoAction: evaluated.undoAction,
-          selectedOptionPreview: evaluated.selectedOptionPreview,
-          dateRange: evaluated.dateRange,
-          simulatedOptions: evaluated.readOnlySimulation
-            ? evaluated.options.map((o) => ({
-                optionId: o.optionId,
-                label: o.label,
-                kind: o.kind,
-                datesFreed: o.datesFreed,
-                bufferDaysConsumed: o.bufferDaysConsumed,
-                remainingBufferDays: o.remainingBufferDays,
-                protectedConflicts: o.protectedConflicts,
-                movedMilestones: o.movedMilestones,
-              }))
-            : undefined,
-        },
-        model: finalState.model ?? 'unknown',
-        tokenUsage: finalState.tokenUsage,
-        repairAttempts: finalState.repairAttempts ?? 0,
-        alreadyFree: evaluated.alreadyFree,
-        parentRunId: run.parentRunId,
-      });
+      await this.executeAgentRun(run);
     } catch (err: unknown) {
       await this.handleFailureWithFence(run.id, leaseToken, err);
     }
   }
 
-  async undoRunAction(runId: string) {
-    const [run] = await this.database.db
-      .select()
-      .from(hagenRuns)
-      .where(eq(hagenRuns.id, runId))
-      .limit(1);
-    if (!run) {
-      throw new NotFoundException(`Hagen run "${runId}" not found.`);
-    }
-
-    const validated = run.validatedOutput as {
-      undoAction?: {
-        type?: string;
-        chapterId?: string;
-        previousFirstPassCompletedOn?: string | null;
-        milestoneId?: string | null;
-        previousMilestoneStatus?: string;
-        previousMilestoneCompletedOn?: string | null;
-        savedMemoryId?: string | null;
-        undone?: boolean;
-      } | null;
-    } | null;
-
-    const undo = validated?.undoAction;
-    if (!undo || undo.type !== 'undo_ce_chapter_completion' || !undo.chapterId) {
-      throw new BadRequestException('No undoable action on this Hagen run.');
-    }
-    if (undo.undone) {
-      return { idempotent: true, run };
-    }
-
-    const now = this.clock.now();
-    await this.database.db.transaction(async (tx) => {
-      await tx
-        .update(ceChapters)
-        .set({
-          firstPassCompletedOn: undo.previousFirstPassCompletedOn ?? null,
-          updatedAt: now,
+  private async conversation(run: HagenRunRecord) {
+    const turns: Array<Record<string, unknown>> = [];
+    const seen = new Set([run.id]);
+    let parentId = run.parentRunId;
+    while (parentId && turns.length < 6 && !seen.has(parentId)) {
+      seen.add(parentId);
+      const [parent] = await this.database.db
+        .select()
+        .from(hagenRuns)
+        .where(eq(hagenRuns.id, parentId));
+      if (!parent) break;
+      const proposals = await this.database.db
+        .select({
+          id: hagenProposals.id,
+          state: hagenProposals.status,
+          selectedOptionId: hagenProposals.selectedOptionId,
+          appliedPlanVersionId: hagenProposals.appliedPlanVersionId,
         })
-        .where(eq(ceChapters.id, undo.chapterId!));
+        .from(hagenProposals)
+        .where(eq(hagenProposals.sourceRunId, parent.id))
+        .limit(3);
+      const checkpoint = parent.contextRefs?.agent as
+        AgentCheckpoint | undefined;
+      turns.push({
+        user: parent.originalRequest,
+        assistant: parent.validatedOutput?.summary,
+        outcome: parent.validatedOutput?.outcome,
+        clarification: parent.validatedOutput?.clarificationQuestion,
+        status: parent.status,
+        proposals,
+        tools: checkpoint?.exchanges.slice(-6).map((exchange) => ({
+          name: exchange.call.name,
+          args: exchange.call.args,
+          result:
+            'error' in exchange.result
+              ? exchange.result.error
+              : boundedJson(exchange.result.data, 1000),
+        })),
+      });
+      parentId = parent.parentRunId;
+    }
+    return turns.reverse();
+  }
 
-      if (undo.milestoneId) {
-        await tx
-          .update(milestones)
+  private async executeAgentRun(run: HagenRunRecord) {
+    const registry = this.tools.registry();
+    const catalog = Object.entries(registry).map(([name, tool]) => ({
+      name,
+      description: tool.description,
+      parameters: z.toJSONSchema(tool.schema, { io: 'input' }),
+    }));
+    const [turns, preferences] = await Promise.all([
+      this.conversation(run),
+      this.database.db
+        .select({
+          scope: hagenMemory.scope,
+          key: hagenMemory.key,
+          content: hagenMemory.content,
+        })
+        .from(hagenMemory)
+        .where(
+          and(
+            eq(hagenMemory.kind, 'preference'),
+            eq(hagenMemory.confirmationStatus, 'confirmed'),
+          ),
+        )
+        .orderBy(desc(hagenMemory.updatedAt))
+        .limit(12),
+    ]);
+    const controller = new AbortController();
+    const deadline = AbortSignal.timeout(80_000);
+    const signal = AbortSignal.any([deadline, controller.signal]);
+    const fence = () =>
+      and(
+        eq(hagenRuns.id, run.id),
+        eq(hagenRuns.leaseToken, run.leaseToken),
+        eq(hagenRuns.status, 'running'),
+        gt(hagenRuns.leaseExpiresAt, this.clock.now()),
+      );
+    let renewing = false;
+    let finished = false;
+    const heartbeat = setInterval(
+      () => {
+        if (renewing || finished) return;
+        renewing = true;
+        const now = this.clock.now();
+        void this.database.db
+          .update(hagenRuns)
           .set({
-            status: undo.previousMilestoneStatus ?? 'pending',
-            completedOn: undo.previousMilestoneCompletedOn ?? null,
-            updatedAt: now,
+            leaseExpiresAt: new Date(now.getTime() + this.config.hagenLeaseMs),
           })
-          .where(eq(milestones.id, undo.milestoneId));
-      }
+          .where(fence())
+          .returning({ id: hagenRuns.id })
+          .then((rows) => {
+            if (!rows.length && !finished)
+              controller.abort(new Error('Run lease changed.'));
+          })
+          .catch(() =>
+            controller.abort(new Error('Unable to renew the run lease.')),
+          )
+          .finally(() => {
+            renewing = false;
+          });
+      },
+      Math.min(3000, Math.floor(this.config.hagenLeaseMs / 3)),
+    );
+    const persist = async (checkpoint: AgentCheckpoint) => {
+      signal.throwIfAborted();
+      const rows = await this.database.db
+        .update(hagenRuns)
+        .set({
+          lastStep: checkpoint.finish ? 'verified' : 'using_tools',
+          contextRefs: { agent: checkpoint },
+        })
+        .where(fence())
+        .returning({ id: hagenRuns.id });
+      if (!rows.length) throw new Error('Run lease changed.');
+    };
 
-      if (undo.savedMemoryId) {
-        await tx
-          .update(hagenMemory)
-          .set({ confirmationStatus: 'retired', updatedAt: now })
-          .where(eq(hagenMemory.id, undo.savedMemoryId));
-      }
+    try {
+      const { checkpoint, repairs } = await runHagenAgent({
+        adapter: this.geminiAdapter,
+        request: run.originalRequest,
+        context: {
+          today: run.contextCutoff,
+          trigger: run.trigger,
+          requestFields: run.preparedRequest,
+          conversation: boundedJson(turns, 17_000),
+          preferences: boundedJson(preferences, 5000),
+        },
+        catalog,
+        signal,
+        checkpoint: (run.contextRefs?.agent as AgentCheckpoint | undefined) ?? {
+          exchanges: [],
+        },
+        save: persist,
+        execute: async (call, current) =>
+          this.database.inTransaction(async (tx) => {
+            signal.throwIfAborted();
+            await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
+            await tx.execute(sql`SET LOCAL statement_timeout = '4s'`);
+            const [locked] = await tx
+              .select({ id: hagenRuns.id })
+              .from(hagenRuns)
+              .where(fence())
+              .for('update');
+            if (!locked) throw new Error('Run lease changed.');
+            const key = this.hashObject(call);
+            const prior = current.exchanges.find(
+              (entry) => this.hashObject(entry.call) === key,
+            );
+            let result: AgentExchange['result'];
+            if (prior) {
+              result = {
+                error:
+                  'Identical tool call already processed. Use the previous result; no operation was repeated.',
+              };
+            } else if (!Object.hasOwn(registry, call.name)) {
+              result = {
+                error: 'Unknown tool. Choose a tool from the catalog.',
+              };
+            } else {
+              try {
+                // Failed domain writes roll back their savepoint. The receipt
+                // and the successful operation share the enclosing run transaction.
+                result = await this.database.inTransaction(async () => {
+                  const output = await registry[call.name].run(call.args, {
+                    asOf: run.contextCutoff,
+                    key: `hagen:${run.id}:${key}`,
+                    results: current.exchanges.map((entry) =>
+                      'data' in entry.result ? entry.result.data : null,
+                    ),
+                  });
+                  signal.throwIfAborted();
+                  return { ...output, data: boundedJson(output.data, 75_000) };
+                });
+              } catch (error) {
+                signal.throwIfAborted();
+                result = {
+                  error:
+                    error instanceof z.ZodError
+                      ? error.issues
+                          .map(
+                            (issue) =>
+                              `${issue.path.join('.')}: ${issue.message}`,
+                          )
+                          .join(' ')
+                          .slice(0, 500)
+                      : error instanceof HttpException ||
+                          (error instanceof Error &&
+                            error.constructor === Error)
+                        ? error.message.slice(0, 400)
+                        : 'Operation failed and its transaction was rolled back.',
+                };
+              }
+            }
+            const next = {
+              ...current,
+              exchanges: [...current.exchanges, { call, result }],
+            };
+            await persist(next);
+            return next;
+          }),
+      });
+      const proposal = latestProposal(checkpoint);
+      const selection = checkpoint.exchanges
+        .toReversed()
+        .flatMap(({ result }) =>
+          'selection' in result && result.selection ? [result.selection] : [],
+        )[0];
+      const receipts = this.receipts(checkpoint);
+      const answer = checkpoint.finish!;
+      const confirmed = receipts.length > 0 || Boolean(proposal || selection);
+      const failures = checkpoint.exchanges.flatMap((entry) =>
+        'error' in entry.result ? [entry.result.error] : [],
+      );
+      const report = this.executionSummary(checkpoint);
+      const summary = confirmed
+        ? [
+            ...report,
+            ...(proposal || selection
+              ? [
+                  `Ready for approval: ${selection?.label ?? proposal?.options[0]?.label}.`,
+                ]
+              : []),
+            ...(answer.outcome === 'blocked' ||
+            answer.outcome === 'needs_clarification'
+              ? [answer.summary]
+              : failures.length && !report.length && !proposal && !selection
+                ? [failures.at(-1)!]
+                : []),
+          ].join(' ')
+        : answer.outcome === 'completed' ||
+            answer.outcome === 'approval_required'
+          ? `No requested change was verified. ${failures.at(-1) ?? 'Hagen did not produce an execution receipt or schedule proposal.'}`
+          : answer.summary;
+      const options = proposal?.options ?? [];
+      await this.publishWithFence(run.id, run.leaseToken, {
+        basePlanVersionId: proposal?.basePlanVersionId ?? null,
+        factRevision: proposal?.factRevision ?? null,
+        scheduleProposalId: proposal?.scheduleProposalId ?? null,
+        options,
+        explanation: {
+          summary,
+          outcome:
+            confirmed ||
+            answer.outcome === 'answered' ||
+            answer.outcome === 'needs_clarification'
+              ? answer.outcome
+              : 'blocked',
+          recommendation: answer.recommendation,
+          needsClarification: answer.outcome === 'needs_clarification',
+          clarificationQuestion:
+            answer.outcome === 'needs_clarification'
+              ? answer.summary
+              : undefined,
+          receipts,
+          selectedOptionPreview: selection,
+          undoAction: receipts.some(
+            (receipt) => receipt.operation === 'log_study_session',
+          )
+            ? { type: 'undo_ce_study_sessions', undone: false }
+            : undefined,
+        },
+        model: checkpoint.model ?? 'agent',
+        tokenUsage: checkpoint.tokenUsage ?? null,
+        alreadyFree: false,
+        repairAttempts: repairs,
+      });
+    } finally {
+      finished = true;
+      clearInterval(heartbeat);
+    }
+  }
 
+  private executionSummary(checkpoint: AgentCheckpoint): string[] {
+    const results: string[] = [];
+    for (const { call, result } of checkpoint.exchanges) {
+      if (!('changes' in result) || !result.changes) continue;
+      const assignments = result.changes.filter(
+        (change) => change.table === 'ce_assignments',
+      );
+      if (
+        call.name === 'log_study_session' ||
+        call.name === 'correct_study_session'
+      ) {
+        for (const change of assignments) {
+          results.push(
+            `${change.updated.resourceName}: ${change.previous?.completedCount} → ${change.updated.completedCount} of ${change.updated.targetCount}.`,
+          );
+        }
+      } else if (call.name === 'complete_first_pass') {
+        const chapter = result.changes.find(
+          (change) => change.table === 'ce_chapters',
+        );
+        results.push(
+          chapter
+            ? `First pass recorded for ${chapter.updated.title}.`
+            : 'First-pass completion was already recorded.',
+        );
+      } else if (result.changes.length) {
+        const labels: Record<string, string> = {
+          update_assignment: 'Updated the study resource.',
+          complete_revision: 'Recorded revision completion.',
+          log_placement_session: 'Recorded placement practice.',
+          correct_placement_attempt: 'Corrected the placement attempt.',
+          create_social_plan: 'Created the social plan.',
+          update_social_plan: 'Updated the social plan.',
+          log_interaction: 'Recorded the interaction.',
+          save_preference: 'Saved the preference.',
+        };
+        results.push(labels[call.name] ?? 'Verified the requested update.');
+      }
+    }
+    return results;
+  }
+
+  private receipts(checkpoint: AgentCheckpoint) {
+    return checkpoint.exchanges.flatMap(({ call, result }) =>
+      'changes' in result && result.changes
+        ? [
+            {
+              operation: call.name,
+              affectedRecords: result.changes,
+              validation: 'verified',
+              transaction: 'committed',
+            },
+          ]
+        : [],
+    );
+  }
+
+  async undoRunAction(runId: string) {
+    const registry = this.tools.registry();
+    const idempotent = await this.database.inTransaction(async (tx) => {
+      const [run] = await tx
+        .select()
+        .from(hagenRuns)
+        .where(eq(hagenRuns.id, runId))
+        .for('update');
+      if (!run) throw new NotFoundException('Hagen run not found.');
+      if (run.status !== 'completed')
+        throw new ConflictException(
+          'Wait for the run to finish before undoing.',
+        );
+      const validated = run.validatedOutput;
+      const undo = validated?.undoAction as
+        { type?: string; undone?: boolean } | undefined;
+      if (undo?.undone) return true;
+      if (undo?.type !== 'undo_ce_study_sessions')
+        throw new BadRequestException('This run has no supported undo.');
+      const checkpoint = run.contextRefs?.agent as AgentCheckpoint;
+      const receipts: Array<Record<string, unknown>> = [];
+      for (const { call, result } of checkpoint.exchanges.toReversed()) {
+        if (
+          call.name !== 'log_study_session' ||
+          !('changes' in result) ||
+          !result.changes
+        )
+          continue;
+        const session = result.changes.find(
+          (entry) => entry.table === 'ce_sessions',
+        );
+        const items = result.changes.filter(
+          (entry) => entry.table === 'ce_session_items',
+        );
+        if (!session || !items.length) continue;
+        const args = {
+          sessionId: session.id,
+          items: items.map((item) => ({
+            assignmentId: item.updated.assignmentId,
+            inputMode: 'delta',
+            value: 0,
+          })),
+        };
+        const correction = await registry.correct_study_session.run(args, {
+          key: `hagen:undo:${run.id}:${session.id}`,
+          asOf: run.contextCutoff,
+          results: [],
+        });
+        if (
+          correction.changes?.some(
+            (entry) =>
+              entry.table === 'ce_session_items' &&
+              items.find((item) => item.id === entry.id)?.updated
+                .quantityDelta !== entry.previous?.quantityDelta,
+          )
+        ) {
+          throw new ConflictException(
+            'A study session has since been corrected. Review its history before undoing.',
+          );
+        }
+        if (
+          correction.changes?.some(
+            (entry) =>
+              entry.table === 'ce_chapters' || entry.table === 'ce_revisions',
+          )
+        ) {
+          throw new ConflictException(
+            'Undo would invalidate a later chapter completion. Review the session and confirm the correction separately.',
+          );
+        }
+        receipts.push({
+          operation: 'undo_study_session',
+          affectedRecords: correction.changes,
+          validation: 'verified',
+          transaction: 'committed',
+        });
+      }
       await tx
         .update(hagenRuns)
         .set({
           validatedOutput: {
             ...validated,
             undoAction: { ...undo, undone: true },
+            undoReceipts: receipts,
           },
-          updatedAt: now,
+          updatedAt: this.clock.now(),
         })
-        .where(eq(hagenRuns.id, run.id));
+        .where(eq(hagenRuns.id, runId));
+      return false;
     });
-
-    const refreshed = await this.getRunStatus(run.id);
-    return { idempotent: false, ...refreshed };
-  }
-
-  private async savePreparedWithFence(
-    runId: string,
-    leaseToken: number,
-    evaluated: EvaluatedHagenContext,
-  ): Promise<boolean> {
-    const updated = await this.database.db
-      .update(hagenRuns)
-      .set({
-        lastStep: 'prepared',
-        preparedRequest: {
-          prepared: true,
-          targetDates: evaluated.targetDates,
-          alreadyFree: evaluated.alreadyFree,
-          basePlanVersionId: evaluated.basePlanVersionId,
-          factRevision: evaluated.factRevision,
-          options: evaluated.options,
-          compactContext: evaluated.compactContext,
-          evaluated,
-        },
-        contextRefs: evaluated.contextRefs,
-        updatedAt: this.clock.now(),
-      })
-      .where(
-        and(
-          eq(hagenRuns.id, runId),
-          eq(hagenRuns.leaseToken, leaseToken),
-          eq(hagenRuns.status, 'running'),
-        ),
-      )
-      .returning({ id: hagenRuns.id });
-    return updated.length > 0;
+    return { idempotent, ...(await this.getRunStatus(runId)) };
   }
 
   private async publishWithFence(
@@ -841,7 +1151,6 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       } | null;
       repairAttempts: number;
       alreadyFree: boolean;
-      parentRunId?: string | null;
     },
   ): Promise<void> {
     await this.database.db.transaction(async (tx) => {
@@ -853,6 +1162,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
             eq(hagenRuns.id, runId),
             eq(hagenRuns.leaseToken, leaseToken),
             eq(hagenRuns.status, 'running'),
+            gt(hagenRuns.leaseExpiresAt, this.clock.now()),
           ),
         )
         .for('update');
@@ -901,22 +1211,6 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
             .where(eq(hagenRuns.id, runId));
           return;
         }
-      }
-
-      if (
-        result.parentRunId &&
-        !result.alreadyFree &&
-        result.options.length > 0
-      ) {
-        await tx
-          .update(hagenProposals)
-          .set({ status: 'superseded', updatedAt: this.clock.now() })
-          .where(
-            and(
-              eq(hagenProposals.sourceRunId, result.parentRunId),
-              eq(hagenProposals.status, 'pending'),
-            ),
-          );
       }
 
       if (
@@ -1047,7 +1341,9 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
     }
 
     const msg =
-      err instanceof Error ? err.message.slice(0, 200) : 'Hagen run failed';
+      err instanceof GeminiAdapterError
+        ? err.message.slice(0, 200)
+        : 'Hagen could not finish this request. Any verified actions are listed in the run receipts.';
     await this.database.db
       .update(hagenRuns)
       .set({
@@ -1071,7 +1367,15 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
   private hashObject(value: unknown): string {
     return crypto
       .createHash('sha256')
-      .update(JSON.stringify(value))
+      .update(
+        JSON.stringify(value, (_key, entry: unknown) =>
+          entry && typeof entry === 'object' && !Array.isArray(entry)
+            ? Object.fromEntries(
+                Object.entries(entry).sort(([a], [b]) => a.localeCompare(b)),
+              )
+            : entry,
+        ),
+      )
       .digest('hex');
   }
 }

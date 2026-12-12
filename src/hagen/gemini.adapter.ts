@@ -17,10 +17,7 @@ export const geminiOutputSchema = z.object({
 export type GeminiStructuredOutput = z.infer<typeof geminiOutputSchema>;
 
 export type GeminiErrorCategory =
-  | 'transient'
-  | 'rate_limit'
-  | 'credential'
-  | 'malformed_output';
+  'transient' | 'rate_limit' | 'credential' | 'malformed_output';
 
 export class GeminiAdapterError extends Error {
   constructor(
@@ -58,6 +55,8 @@ export interface GeminiJsonRequest<T> {
   context: Record<string, unknown>;
   schema: z.ZodType<T>;
   responseSchema?: Schema;
+  signal?: AbortSignal;
+  maxOutputTokens?: number;
   repairFeedback?: string;
 }
 
@@ -71,9 +70,7 @@ export interface GeminiAdapter {
   generateStructured(
     req: GeminiGenerateRequest,
   ): Promise<GeminiGenerateResponse>;
-  generateJson?<T>(
-    req: GeminiJsonRequest<T>,
-  ): Promise<GeminiJsonResponse<T>>;
+  generateJson?<T>(req: GeminiJsonRequest<T>): Promise<GeminiJsonResponse<T>>;
 }
 
 function stripJsonFences(raw: string): string {
@@ -143,7 +140,9 @@ export class SdkGeminiAdapter implements GeminiAdapter {
       model === 'gemini-3.5-flash'
         ? 'gemini-3.5-flash-lite'
         : 'gemini-3.5-flash';
-    const candidateModels = [...new Set([model, secondaryModel].filter(Boolean))];
+    const candidateModels = [
+      ...new Set([model, secondaryModel].filter(Boolean)),
+    ];
 
     let rawText = '';
     let resolvedModel = model;
@@ -151,33 +150,26 @@ export class SdkGeminiAdapter implements GeminiAdapter {
     let lastError: GeminiAdapterError | null = null;
 
     for (const candidateModel of candidateModels) {
+      if (req.signal?.aborted) throw req.signal.reason;
       try {
-        const response = await Promise.race([
-          ai.models.generateContent({
-            model: candidateModel,
-            contents: promptPayload,
-            config: {
-              systemInstruction: req.systemInstruction,
-              responseMimeType: 'application/json',
-              ...(req.responseSchema
-                ? { responseSchema: req.responseSchema }
-                : {}),
-              temperature: 0.2,
-            },
-          }),
-          new Promise<never>((_, reject) =>
-            setTimeout(
-              () =>
-                reject(
-                  new GeminiAdapterError(
-                    'transient',
-                    `Gemini SDK request timed out after ${timeoutMs}ms.`,
-                  ),
-                ),
-              timeoutMs,
-            ),
-          ),
-        ]);
+        const timeout = AbortSignal.timeout(timeoutMs);
+        const signal = req.signal
+          ? AbortSignal.any([timeout, req.signal])
+          : timeout;
+        const response = await ai.models.generateContent({
+          model: candidateModel,
+          contents: promptPayload,
+          config: {
+            systemInstruction: req.systemInstruction,
+            responseMimeType: 'application/json',
+            ...(req.responseSchema
+              ? { responseSchema: req.responseSchema }
+              : {}),
+            temperature: 0.2,
+            maxOutputTokens: req.maxOutputTokens ?? 2048,
+            abortSignal: signal,
+          },
+        });
 
         rawText = response.text ?? '';
         resolvedModel = response.modelVersion || candidateModel;
@@ -191,6 +183,7 @@ export class SdkGeminiAdapter implements GeminiAdapter {
         lastError = null;
         break;
       } catch (err) {
+        if (req.signal?.aborted) throw req.signal.reason;
         if (err instanceof GeminiAdapterError) {
           lastError = err;
           if (err.category === 'credential' || err.category === 'rate_limit') {
@@ -220,7 +213,7 @@ export class SdkGeminiAdapter implements GeminiAdapter {
         ) {
           lastError = new GeminiAdapterError(
             'credential',
-            `Gemini model configuration error: ${msg.slice(0, 160)}`,
+            `Configured Gemini model is unavailable.`,
           );
           continue;
         }
@@ -238,7 +231,7 @@ export class SdkGeminiAdapter implements GeminiAdapter {
         }
         lastError = new GeminiAdapterError(
           'transient',
-          `Gemini SDK error: ${msg.slice(0, 200)}`,
+          `Gemini request failed or timed out.`,
         );
         continue;
       }

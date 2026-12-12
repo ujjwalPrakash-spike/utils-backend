@@ -42,6 +42,7 @@ export interface SchedulerMilestoneInput {
 export interface SchedulerDependencyInput {
   predecessorId: string;
   successorId: string;
+  handoffDays?: 0 | 1;
 }
 
 export interface SchedulerDayCapacityInput {
@@ -52,6 +53,7 @@ export interface SchedulerDayCapacityInput {
 
 export interface SchedulerInput {
   mode: 'baseline' | 'forecast';
+  allowEarlyContingency?: boolean;
   goals: SchedulerGoalInput[];
   milestones: SchedulerMilestoneInput[];
   dependencies: SchedulerDependencyInput[];
@@ -170,7 +172,7 @@ export function computeSchedule(input: SchedulerInput): SchedulerOutput {
   );
 
   // 3. Validate dependencies & compute deterministic topological order
-  const preds = new Map<string, string[]>();
+  const preds = new Map<string, SchedulerDependencyInput[]>();
   const succs = new Map<string, string[]>();
   const inDegree = new Map<string, number>();
 
@@ -215,7 +217,7 @@ export function computeSchedule(input: SchedulerInput): SchedulerOutput {
         ],
       };
     }
-    preds.get(dep.successorId)!.push(dep.predecessorId);
+    preds.get(dep.successorId)!.push(dep);
     succs.get(dep.predecessorId)!.push(dep.successorId);
     inDegree.set(dep.successorId, (inDegree.get(dep.successorId) ?? 0) + 1);
   }
@@ -278,14 +280,14 @@ export function computeSchedule(input: SchedulerInput): SchedulerOutput {
     const predIds = preds.get(milestoneId) ?? [];
 
     let earliestFromDeps: LocalDate | null = null;
-    for (const pId of predIds) {
+    for (const { predecessorId: pId, handoffDays } of predIds) {
       const predInput = milestoneMap.get(pId)!;
       const predScheduled = scheduledMap.get(pId)!;
       const predFinish =
         predInput.status === 'completed' && predInput.completedOn
           ? predInput.completedOn
           : predScheduled.dueDate;
-      const handoffDate = addDays(predFinish, 1);
+      const handoffDate = addDays(predFinish, handoffDays ?? 1);
       earliestFromDeps = earliestFromDeps
         ? maxDate(earliestFromDeps, handoffDate)
         : handoffDate;
@@ -375,7 +377,7 @@ export function computeSchedule(input: SchedulerInput): SchedulerOutput {
       if (m.policy === 'fixed' && compareDates(slot.date, m.dueDate) > 0) {
         break;
       }
-      if (!isSlotEligible(slot, m, input.mode, effectiveEarliestStart)) {
+      if (!isSlotEligible(slot, m, input, effectiveEarliestStart)) {
         continue;
       }
       if (slot.remainingHalfUnits <= 0) {
@@ -505,7 +507,12 @@ function tryPreserveExistingAllocations(
       return null;
     }
     const slot = slotByDate.get(date);
-    if (!slot || slot.purpose === 'unavailable') {
+    if (
+      !slot ||
+      slot.purpose === 'unavailable' ||
+      (slot.purpose === 'protected_revision' && m.kind !== 'revision') ||
+      (m.policy === 'fixed' && compareDates(date, m.dueDate) > 0)
+    ) {
       return null;
     }
     const half = toHalfUnits(units);
@@ -528,7 +535,7 @@ function tryPreserveExistingAllocations(
 function isSlotEligible(
   slot: CapacitySlot,
   m: SchedulerMilestoneInput,
-  mode: 'baseline' | 'forecast',
+  input: SchedulerInput,
   effectiveEarliestStart: LocalDate,
 ): boolean {
   if (slot.purpose === 'unavailable' || slot.remainingHalfUnits <= 0) {
@@ -543,11 +550,12 @@ function isSlotEligible(
   // Contingency days stay reserved during baseline creation, and are consumed in forecast mode
   // only when the milestone is pushed to/past its due date.
   if (slot.purpose === 'contingency') {
-    if (mode === 'baseline') {
+    if (input.mode === 'baseline') {
       return false;
     }
     return (
-      compareDates(slot.date, m.dueDate) >= 0 &&
+      (input.allowEarlyContingency ||
+        compareDates(slot.date, m.dueDate) >= 0) &&
       compareDates(slot.date, effectiveEarliestStart) >= 0
     );
   }

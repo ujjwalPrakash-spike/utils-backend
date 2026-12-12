@@ -5,11 +5,11 @@ export const createHagenRunSchema = z.object({
   trigger: z
     .enum(['free_text', 'chapter_completed', 'weekly_briefing', 'follow_up'])
     .default('free_text'),
-  originalRequest: z.string().min(1),
-  targetDates: z.array(localDateSchema).optional(),
+  originalRequest: z.string().trim().min(1).max(6000),
+  targetDates: z.array(localDateSchema).max(30).optional(),
   parentRunId: z.string().uuid().optional(),
   chapterId: z.string().uuid().optional(),
-  clientRequestId: z.string().min(1).optional(),
+  clientRequestId: z.string().min(1).max(160).optional(),
   runInline: z.boolean().default(false),
 });
 

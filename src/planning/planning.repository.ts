@@ -65,6 +65,24 @@ export class PlanningRepository {
     return rows[0] ?? null;
   }
 
+  async lockCurrentPlanVersion(
+    tx: DrizzleDatabase,
+  ): Promise<PlanVersionRecord | null> {
+    const [version] = await tx
+      .select()
+      .from(planVersions)
+      .where(eq(planVersions.isCurrent, true))
+      .for('update');
+    // A concurrent approval can replace the qualifying row while we wait.
+    if (version) return version;
+    const [replacement] = await tx
+      .select()
+      .from(planVersions)
+      .where(eq(planVersions.isCurrent, true))
+      .for('update');
+    return replacement ?? null;
+  }
+
   async loadPlanSnapshot(
     version: PlanVersionRecord,
     tx: DrizzleDatabase = this.database.db,

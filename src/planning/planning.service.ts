@@ -403,7 +403,7 @@ export class PlanningService {
       };
     }
 
-    const currentVersion = await this.repo.findCurrentPlanVersion(tx);
+    const currentVersion = await this.repo.lockCurrentPlanVersion(tx);
     if (!currentVersion) {
       throw new NotFoundException('No active Current Plan found.');
     }
@@ -575,7 +575,7 @@ export class PlanningService {
         );
       }
 
-      const currentVersion = await this.repo.findCurrentPlanVersion(tx);
+      const currentVersion = await this.repo.lockCurrentPlanVersion(tx);
       if (!currentVersion) {
         throw new NotFoundException('No active Current Plan found.');
       }
@@ -691,7 +691,7 @@ export class PlanningService {
 
   async updateCurrentCapacity(input: UpdateCapacityInput) {
     return this.repo.db.transaction(async (tx) => {
-      let currentVersion = await this.repo.findCurrentPlanVersion(tx);
+      let currentVersion = await this.repo.lockCurrentPlanVersion(tx);
       if (!currentVersion) {
         throw new NotFoundException('No active Current Plan found.');
       }
@@ -850,7 +850,7 @@ export class PlanningService {
       approvalReason: input.approvalReason,
     });
 
-    return this.repo.db.transaction(async (tx) => {
+    const result = await this.repo.db.transaction(async (tx) => {
       // 1. Check idempotency key first
       const existingByKey = await this.repo.findProposalByIdempotencyKey(
         input.idempotencyKey,
@@ -892,6 +892,12 @@ export class PlanningService {
         );
       }
 
+      if (proposal.status !== 'pending') {
+        throw new ConflictException(
+          `Proposal cannot be approved in status "${proposal.status}".`,
+        );
+      }
+
       // Lock the proposal's base plan version so concurrent approvals serialize cleanly
       const baseVersionRows = await tx
         .select()
@@ -915,9 +921,10 @@ export class PlanningService {
           .update(scheduleProposals)
           .set({ status: 'stale' })
           .where(eq(scheduleProposals.id, proposal.id));
-        throw new ConflictException(
-          'Proposal is stale because a newer plan version is already active. Preview again.',
-        );
+        return {
+          stale:
+            'Proposal is stale because a newer plan version is already active. Preview again.',
+        };
       }
 
       // 3. Recheck head & factRevision inside the write transaction
@@ -932,9 +939,10 @@ export class PlanningService {
           .update(scheduleProposals)
           .set({ status: 'stale' })
           .where(eq(scheduleProposals.id, proposal.id));
-        throw new ConflictException(
-          'Proposal is stale because the plan, progress, or capacity changed. Preview again.',
-        );
+        return {
+          stale:
+            'Proposal is stale because the plan, progress, or capacity changed. Preview again.',
+        };
       }
 
       // 4. Re-run the exact same pure scheduler inside the write transaction
@@ -952,6 +960,31 @@ export class PlanningService {
       // 4b. Revalidate pendingAdditions against remaining capacity on the current schedule
       const additions = proposal.pendingAdditions ?? [];
       if (additions.length > 0) {
+        const revisions = await tx
+          .select()
+          .from(ceRevisions)
+          .where(eq(ceRevisions.proposalId, proposal.id))
+          .for('update');
+        if (
+          additions.some(
+            (addition) =>
+              !revisions.some(
+                (revision) =>
+                  revision.id === addition.ceRevisionId &&
+                  revision.milestoneId === addition.milestoneId &&
+                  revision.status === 'pending',
+              ),
+          )
+        ) {
+          await tx
+            .update(scheduleProposals)
+            .set({ status: 'stale' })
+            .where(eq(scheduleProposals.id, proposal.id));
+          return {
+            stale:
+              'The pending revision has changed. Prepare a fresh proposal.',
+          };
+        }
         const remainingMap = this.getRemainingCapacityHalfUnitsMap(
           snapshot,
           output.milestones,
@@ -965,9 +998,9 @@ export class PlanningService {
                 .update(scheduleProposals)
                 .set({ status: 'stale' })
                 .where(eq(scheduleProposals.id, proposal.id));
-              throw new ConflictException(
-                `Insufficient remaining capacity on ${date} for revision; revalidate proposal.`,
-              );
+              return {
+                stale: `Insufficient remaining capacity on ${date} for revision; revalidate proposal.`,
+              };
             }
             remainingMap.set(date, availHalf - neededHalf);
           }
@@ -1016,6 +1049,8 @@ export class PlanningService {
         plan: this.formatSnapshot(nextSnapshot),
       };
     });
+    if ('stale' in result) throw new ConflictException(result.stale);
+    return result;
   }
 
   async getCalendar(query: CalendarQueryInput) {
@@ -1123,7 +1158,7 @@ export class PlanningService {
     };
   }
 
-  private toSchedulerInput(snapshot: PlanSnapshotData): SchedulerInput {
+  toSchedulerInput(snapshot: PlanSnapshotData): SchedulerInput {
     const milestoneById = new Map(snapshot.milestones.map((m) => [m.id, m]));
     const schedByMilestoneId = new Map(
       snapshot.schedules.map((s) => [s.milestoneId, s]),
@@ -1341,13 +1376,23 @@ export class PlanningService {
           dueDate: s.dueDate,
           remainingEstimateDays: Number(s.remainingEstimateDays),
           policy: s.policy,
+          allocatedDays: Object.entries(s.allocatedDays ?? {}).sort(
+            ([a], [b]) => a.localeCompare(b),
+          ),
         })),
+      dependencies: snapshot.dependencies
+        .map((d) => [d.predecessorId, d.successorId].join(':'))
+        .sort(),
+      goals: snapshot.goals
+        .map((g) => [g.id, g.targetDate, g.isProtected])
+        .sort(),
       capacities: [...snapshot.capacities]
         .sort((a, b) => compareDates(a.date, b.date))
         .map((c) => ({
           date: c.date,
           capacityUnits: Number(c.capacityUnits),
           purpose: c.purpose,
+          consumedAsContingency: c.consumedAsContingency,
         })),
     };
     return this.hashObject(canonical);
