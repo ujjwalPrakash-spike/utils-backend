@@ -272,6 +272,17 @@ export class HagenContextService {
           memorySummary,
         );
 
+      case 'update_ce_targets':
+        return this.evaluateUpdateCeTargetsIntent({
+          originalRequest: params.originalRequest,
+          asOfDate: params.asOfDate,
+          chapterQuery: interpreted.chapterQuery,
+          lectureCount: interpreted.lectureCount ?? null,
+          problemCount: interpreted.problemCount ?? null,
+          inheritedChapterId: params.inheritedChapterId,
+          memories: memorySummary,
+        });
+
       case 'general_advice':
         return this.evaluateGeneralAdviceIntent(
           params.originalRequest,
@@ -1323,6 +1334,7 @@ export class HagenContextService {
           systemInstruction:
             'Classify the user planning request into a single JSON object. ' +
             'Use "reorder_chapters" when the user wants one chapter/subject scheduled before another (set firstTarget and beforeTarget). ' +
+            'Use "update_ce_targets" when the user wants to edit/set lecture or problem/question counts for a CE chapter (set chapterQuery, lectureCount, problemCount). ' +
             'Use "free_day" when the user wants to free or block dates (set targetDates as YYYY-MM-DD using asOfDate). ' +
             'Use "simulate_skip" for read-only what-if skip questions. ' +
             'Use "general_advice" for open-ended study, workload, priority, or status questions. ' +
@@ -1346,6 +1358,8 @@ export class HagenContextService {
               chapterQuery: { type: Type.STRING },
               firstTarget: { type: Type.STRING },
               beforeTarget: { type: Type.STRING },
+              lectureCount: { type: Type.INTEGER },
+              problemCount: { type: Type.INTEGER },
               observationNote: { type: Type.STRING },
               examQuery: { type: Type.STRING },
               optionIndex: { type: Type.INTEGER },
@@ -1382,6 +1396,8 @@ export class HagenContextService {
           chapterQuery: parsed.chapterQuery ?? null,
           firstTarget: parsed.firstTarget ?? null,
           beforeTarget: parsed.beforeTarget ?? null,
+          lectureCount: parsed.lectureCount ?? null,
+          problemCount: parsed.problemCount ?? null,
           observationNote: parsed.observationNote ?? null,
           examQuery: parsed.examQuery ?? null,
           optionIndex: parsed.optionIndex ?? null,
@@ -1777,6 +1793,213 @@ export class HagenContextService {
       contextRefs: {
         asOfDate,
         memoryIds,
+      },
+    };
+  }
+
+  private async evaluateUpdateCeTargetsIntent(params: {
+    originalRequest: string;
+    asOfDate: LocalDate;
+    chapterQuery: string | null;
+    lectureCount: number | null;
+    problemCount: number | null;
+    inheritedChapterId?: string | null;
+    memories: Array<{ kind: string; scope: string; content: string }>;
+  }): Promise<EvaluatedHagenContext> {
+    const allChapters = await this.ceService.listChapters();
+    const query = params.chapterQuery?.toLowerCase().trim() ?? '';
+
+    let matches = params.inheritedChapterId
+      ? allChapters.filter((c) => c.id === params.inheritedChapterId)
+      : [];
+
+    if (matches.length === 0 && query) {
+      const titleOrCodeMatches = allChapters.filter(
+        (c) =>
+          c.code.toLowerCase() === query ||
+          c.title.toLowerCase() === query ||
+          c.title.toLowerCase().includes(query) ||
+          query.includes(c.title.toLowerCase()),
+      );
+      matches =
+        titleOrCodeMatches.length > 0
+          ? titleOrCodeMatches
+          : allChapters.filter(
+              (c) =>
+                c.subject.toLowerCase().includes(query) ||
+                query.includes(c.subject.toLowerCase()),
+            );
+    }
+
+    if (matches.length === 0 && !query) {
+      const ceHome = await this.ceService.getHomeReadModel();
+      if (ceHome.currentChapter) {
+        const current = allChapters.find(
+          (c) => c.id === ceHome.currentChapter?.id,
+        );
+        if (current) matches = [current];
+      }
+    }
+
+    if (matches.length === 0) {
+      return {
+        intent: 'update_ce_targets',
+        targetDates: [],
+        dateRange: null,
+        basePlanVersionId: null,
+        factRevision: null,
+        needsClarification: true,
+        clarificationQuestion:
+          allChapters.length > 0
+            ? `Which CE chapter should I update? (${allChapters.slice(0, 8).map((c) => `${c.code}: ${c.title}`).join('; ')})`
+            : 'No CE chapters are configured yet.',
+        alreadyFree: false,
+        missingPlan: false,
+        readOnlySimulation: false,
+        singleOptionReason: null,
+        deterministicSummary: null,
+        deterministicRecommendation: null,
+        undoAction: null,
+        selectedOptionPreview: null,
+        chapterId: null,
+        options: [],
+        compactContext: {
+          intent: 'update_ce_targets',
+          asOfDate: params.asOfDate,
+          query: params.chapterQuery,
+        },
+        contextRefs: { asOfDate: params.asOfDate },
+      };
+    }
+
+    if (matches.length > 1) {
+      return {
+        intent: 'update_ce_targets',
+        targetDates: [],
+        dateRange: null,
+        basePlanVersionId: null,
+        factRevision: null,
+        needsClarification: true,
+        clarificationQuestion: `Multiple chapters match "${params.chapterQuery}": ${matches.slice(0, 6).map((c) => `${c.code} (${c.title})`).join(' or ')}. Which one should I update?`,
+        alreadyFree: false,
+        missingPlan: false,
+        readOnlySimulation: false,
+        singleOptionReason: null,
+        deterministicSummary: null,
+        deterministicRecommendation: null,
+        undoAction: null,
+        selectedOptionPreview: null,
+        chapterId: null,
+        options: [],
+        compactContext: {
+          intent: 'update_ce_targets',
+          asOfDate: params.asOfDate,
+          matchingChapters: matches.map((c) => ({
+            id: c.id,
+            code: c.code,
+            title: c.title,
+          })),
+        },
+        contextRefs: { asOfDate: params.asOfDate },
+      };
+    }
+
+    const chapter = matches[0];
+    const detail = await this.ceService.getChapterDetail(chapter.id);
+    const lectureAssignments = detail.assignments.filter(
+      (a) => a.passNumber === detail.currentPass && a.kind === 'lectures',
+    );
+    const practiceAssignments = detail.assignments.filter(
+      (a) => a.passNumber === detail.currentPass && a.kind !== 'lectures',
+    );
+
+    const changes: string[] = [];
+    const errors: string[] = [];
+
+    if (params.lectureCount != null) {
+      const target = lectureAssignments[0];
+      if (target) {
+        try {
+          await this.ceService.updateAssignment(target.id, {
+            targetCount: params.lectureCount,
+          });
+          changes.push(
+            `lectures ${target.targetCount} -> ${params.lectureCount}`,
+          );
+        } catch (err) {
+          errors.push(
+            err instanceof Error ? err.message : 'Failed to update lectures.',
+          );
+        }
+      } else {
+        errors.push(`No lectures assignment found for ${chapter.title}.`);
+      }
+    }
+
+    if (params.problemCount != null) {
+      const target = practiceAssignments[0];
+      if (target) {
+        try {
+          await this.ceService.updateAssignment(target.id, {
+            targetCount: params.problemCount,
+          });
+          changes.push(
+            `problems (${target.kind}) ${target.targetCount} -> ${params.problemCount}`,
+          );
+        } catch (err) {
+          errors.push(
+            err instanceof Error ? err.message : 'Failed to update problems.',
+          );
+        }
+      } else {
+        errors.push(`No practice/problem assignment found for ${chapter.title}.`);
+      }
+    }
+
+    const summaryText =
+      changes.length > 0
+        ? `Updated ${chapter.title} (${chapter.subject}): ${changes.join(', ')}.${errors.length > 0 ? ` Note: ${errors.join(' ')}` : ''}`
+        : errors.length > 0
+          ? `Could not update ${chapter.title}: ${errors.join(' ')}`
+          : `No lecture or problem count change was detected for ${chapter.title}.`;
+
+    return {
+      intent: 'update_ce_targets',
+      targetDates: [],
+      dateRange: null,
+      basePlanVersionId: null,
+      factRevision: null,
+      needsClarification: false,
+      clarificationQuestion: null,
+      alreadyFree: false,
+      missingPlan: false,
+      readOnlySimulation: false,
+      singleOptionReason: null,
+      deterministicSummary: summaryText,
+      deterministicRecommendation:
+        changes.length > 0
+          ? 'Open the chapter in CE Prep to verify the updated lecture and practice totals.'
+          : 'Specify the chapter and the exact lecture or problem counts to update.',
+      undoAction: null,
+      selectedOptionPreview: null,
+      chapterId: chapter.id,
+      options: [],
+      compactContext: {
+        asOfDate: params.asOfDate,
+        intent: 'update_ce_targets',
+        chapter: {
+          id: chapter.id,
+          code: chapter.code,
+          title: chapter.title,
+          subject: chapter.subject,
+        },
+        changes,
+        errors,
+        memories: params.memories,
+      },
+      contextRefs: {
+        asOfDate: params.asOfDate,
+        chapterId: chapter.id,
       },
     };
   }

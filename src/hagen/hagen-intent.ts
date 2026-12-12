@@ -10,6 +10,7 @@ export type HagenIntentKind =
   | 'simulate_skip'
   | 'free_day'
   | 'reorder_chapters'
+  | 'update_ce_targets'
   | 'select_proposal_option'
   | 'social_person_query'
   | 'general_advice'
@@ -22,6 +23,8 @@ export interface InterpretedHagenIntent {
   chapterQuery: string | null;
   firstTarget?: string | null;
   beforeTarget?: string | null;
+  lectureCount?: number | null;
+  problemCount?: number | null;
   observationNote: string | null;
   examQuery: 'ssc_je' | 'gate_psu' | 'ese' | null;
   optionIndex: number | null;
@@ -40,6 +43,7 @@ export const llmIntentSchema = z.object({
     'simulate_skip',
     'free_day',
     'reorder_chapters',
+    'update_ce_targets',
     'select_proposal_option',
     'social_person_query',
     'general_advice',
@@ -49,6 +53,8 @@ export const llmIntentSchema = z.object({
   chapterQuery: z.string().nullable().optional(),
   firstTarget: z.string().nullable().optional(),
   beforeTarget: z.string().nullable().optional(),
+  lectureCount: z.number().int().min(0).max(500).nullable().optional(),
+  problemCount: z.number().int().min(0).max(2000).nullable().optional(),
   observationNote: z.string().nullable().optional(),
   examQuery: z.enum(['ssc_je', 'gate_psu', 'ese']).nullable().optional(),
   optionIndex: z.number().int().min(0).max(5).nullable().optional(),
@@ -352,6 +358,35 @@ export function classifyHagenIntentDeterministic(params: {
       chapterQuery: null,
       firstTarget: reorderMatch[1].trim(),
       beforeTarget: reorderMatch[2].trim(),
+      observationNote: null,
+      examQuery: null,
+      optionIndex: null,
+      personQuery: null,
+      confidence: 'high',
+    };
+  }
+
+  // 5c. Edit CE chapter lecture / problem target counts
+  const lecMatch = /\b(\d+)\s+lectures?\b/i.exec(lower);
+  const probMatch = /\b(\d+)\s+(?:problems?|questions?|pyqs?|dpp)\b/i.exec(lower);
+  if (
+    (lecMatch || probMatch) &&
+    /\b(edit|change|update|set|make|have to do|need to do|got|total)\b/i.test(lower)
+  ) {
+    const lectureCount = lecMatch ? Number.parseInt(lecMatch[1], 10) : null;
+    const problemCount = probMatch ? Number.parseInt(probMatch[1], 10) : null;
+    const forMatch = /\b(?:for|in|on)\s+([a-z0-9\s&-]+?)(?:\s+(?:i\s+have|edit|change|update|set|make|to\s+\d+|\d+\s+lectures?|\d+\s+problems?|please|$))/i.exec(
+      text,
+    );
+    const chapterQuery = forMatch?.[1]?.trim() || null;
+
+    return {
+      intent: 'update_ce_targets',
+      targetDates: [],
+      dateRange: null,
+      chapterQuery,
+      lectureCount,
+      problemCount,
       observationNote: null,
       examQuery: null,
       optionIndex: null,
