@@ -689,6 +689,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         and(
           eq(hagenRuns.errorCategory, 'rate_limit'),
           gt(hagenRuns.nextRetryAt, now),
+          sql`${hagenRuns.preparedRequest}->>'providerCooldownScope' = 'model_chain'`,
         ),
       )
       .orderBy(desc(hagenRuns.nextRetryAt))
@@ -1404,6 +1405,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           .update(hagenRuns)
           .set({
             status: sql`CASE WHEN ${hagenRuns.status} = 'cancelled' THEN 'cancelled' ELSE 'failed' END`,
+            preparedRequest: sql`coalesce(${hagenRuns.preparedRequest}, '{}'::jsonb) || '{"providerCooldownScope":"model_chain"}'::jsonb`,
             errorCategory: 'rate_limit',
             sanitizedError: this.providerCooldownMessage(until),
             nextRetryAt: until,

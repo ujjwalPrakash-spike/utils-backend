@@ -1,9 +1,17 @@
-import { GoogleGenAI, Type, type Schema } from '@google/genai';
+import {
+  ApiError,
+  GoogleGenAI,
+  ThinkingLevel,
+  Type,
+  type Schema,
+} from '@google/genai';
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
 import { AppConfigService } from '../config/app-config.service';
 
 export const GEMINI_ADAPTER = Symbol('GEMINI_ADAPTER');
+const FLASH_LITE = 'gemini-3.5-flash-lite';
+const GEMMA = 'gemma-4-31b-it';
 
 export const geminiOutputSchema = z.object({
   summary: z.string().min(1),
@@ -96,6 +104,8 @@ function parseRetryAfterMs(err: unknown): number | undefined {
  */
 @Injectable()
 export class SdkGeminiAdapter implements GeminiAdapter {
+  private readonly modelCooldowns = new Map<string, number>();
+
   constructor(private readonly config: AppConfigService) {}
 
   async generateStructured(
@@ -129,77 +139,85 @@ export class SdkGeminiAdapter implements GeminiAdapter {
       );
     }
 
-    const ai = new GoogleGenAI({ apiKey });
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { retryOptions: { attempts: 1 } },
+    });
     const promptPayload = JSON.stringify({
       userPrompt: req.userPrompt,
       context: req.context,
       ...(req.repairFeedback ? { repairFeedback: req.repairFeedback } : {}),
     });
 
-    const secondaryModel =
-      model === 'gemini-3.5-flash'
-        ? 'gemini-3.5-flash-lite'
-        : 'gemini-3.5-flash';
-    const candidateModels = [
-      ...new Set([model, secondaryModel].filter(Boolean)),
-    ];
+    const primary = model === 'gemini-3.5-flash' ? FLASH_LITE : model;
+    const candidates = new Set([primary, 'gemini-3.1-flash-lite', GEMMA]);
+    let retryAt = Infinity;
+    let recoverableError: GeminiAdapterError | undefined;
 
-    let rawText = '';
-    let resolvedModel = model;
-    let tokenUsage: GeminiTokenUsage | null = null;
-    let lastError: GeminiAdapterError | null = null;
+    for (const candidate of candidates) {
+      req.signal?.throwIfAborted();
+      const modelRetryAt = this.modelCooldowns.get(candidate);
+      if (modelRetryAt && modelRetryAt > Date.now()) {
+        retryAt = Math.min(retryAt, modelRetryAt);
+        continue;
+      }
 
-    for (const candidateModel of candidateModels) {
-      if (req.signal?.aborted) throw req.signal.reason;
       try {
         const timeout = AbortSignal.timeout(timeoutMs);
         const signal = req.signal
           ? AbortSignal.any([timeout, req.signal])
           : timeout;
         const response = await ai.models.generateContent({
-          model: candidateModel,
+          model: candidate,
           contents: promptPayload,
           config: {
-            systemInstruction: req.systemInstruction,
-            responseMimeType: 'application/json',
-            ...(req.responseSchema
-              ? { responseSchema: req.responseSchema }
-              : {}),
+            ...(candidate === GEMMA
+              ? {
+                  systemInstruction:
+                    req.systemInstruction +
+                    '\nReturn only JSON matching this schema: ' +
+                    JSON.stringify(
+                      req.responseSchema ??
+                        z.toJSONSchema(req.schema, { unrepresentable: 'any' }),
+                    ),
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+                }
+              : {
+                  systemInstruction: req.systemInstruction,
+                  responseMimeType: 'application/json',
+                  ...(req.responseSchema
+                    ? { responseSchema: req.responseSchema }
+                    : {}),
+                }),
             temperature: 0.2,
             maxOutputTokens: req.maxOutputTokens ?? 2048,
             abortSignal: signal,
           },
         });
-
-        rawText = response.text ?? '';
-        resolvedModel = response.modelVersion || candidateModel;
-        if (response.usageMetadata) {
-          tokenUsage = {
-            promptTokens: response.usageMetadata.promptTokenCount,
-            completionTokens: response.usageMetadata.candidatesTokenCount,
-            totalTokens: response.usageMetadata.totalTokenCount,
-          };
-        }
-        lastError = null;
-        break;
+        req.signal?.throwIfAborted();
+        const output = this.validateResponse(response.text ?? '', req.schema);
+        return {
+          model: response.modelVersion || candidate,
+          output,
+          tokenUsage: response.usageMetadata
+            ? {
+                promptTokens: response.usageMetadata.promptTokenCount,
+                completionTokens: response.usageMetadata.candidatesTokenCount,
+                totalTokens: response.usageMetadata.totalTokenCount,
+              }
+            : null,
+        };
       } catch (err) {
-        if (req.signal?.aborted) throw req.signal.reason;
-        if (err instanceof GeminiAdapterError) {
-          lastError = err;
-          if (err.category === 'credential' || err.category === 'rate_limit') {
-            throw err;
-          }
-          continue;
-        }
-        const msg = err instanceof Error ? err.message : String(err);
-        const lower = msg.toLowerCase();
+        req.signal?.throwIfAborted();
+        const status = err instanceof ApiError ? err.status : undefined;
+        const message = (
+          err instanceof Error ? err.message : String(err)
+        ).toLowerCase();
         if (
-          lower.includes('401') ||
-          lower.includes('403') ||
-          lower.includes('api key') ||
-          lower.includes('api_key_invalid') ||
-          lower.includes('permission_denied') ||
-          lower.includes('unauthenticated')
+          status === 401 ||
+          /\b401\b|api[_ ]key[_ ]invalid|api key not valid|unauthenticated/.test(
+            message,
+          )
         ) {
           throw new GeminiAdapterError(
             'credential',
@@ -207,40 +225,48 @@ export class SdkGeminiAdapter implements GeminiAdapter {
           );
         }
         if (
-          lower.includes('404') ||
-          lower.includes('no longer available') ||
-          lower.includes('not found')
+          status === 429 ||
+          /\b429\b|rate limit|resource_exhausted|quota/.test(message)
         ) {
-          lastError = new GeminiAdapterError(
-            'credential',
-            `Configured Gemini model is unavailable.`,
-          );
+          const until = Date.now() + (parseRetryAfterMs(err) ?? 15_000);
+          this.modelCooldowns.set(candidate, until);
+          retryAt = Math.min(retryAt, until);
           continue;
         }
         if (
-          lower.includes('429') ||
-          lower.includes('rate limit') ||
-          lower.includes('resource_exhausted') ||
-          lower.includes('quota')
+          status === 403 ||
+          status === 404 ||
+          /\b(?:403|404)\b|permission_denied|not found|no longer available/.test(
+            message,
+          )
         ) {
-          throw new GeminiAdapterError(
-            'rate_limit',
-            'Gemini rate limit exceeded.',
-            parseRetryAfterMs(err) ?? 15000,
-          );
+          continue;
         }
-        lastError = new GeminiAdapterError(
-          'transient',
-          `Gemini request failed or timed out.`,
-        );
-        continue;
+        recoverableError =
+          err instanceof GeminiAdapterError
+            ? err
+            : new GeminiAdapterError(
+                'transient',
+                'Gemini request failed or timed out.',
+              );
       }
     }
 
-    if (lastError) {
-      throw lastError;
+    if (recoverableError) throw recoverableError;
+    if (Number.isFinite(retryAt)) {
+      throw new GeminiAdapterError(
+        'rate_limit',
+        'Gemini model fallbacks are rate limited or unavailable.',
+        Math.max(1000, retryAt - Date.now()),
+      );
     }
+    throw new GeminiAdapterError(
+      'credential',
+      'None of the configured Gemini models are available.',
+    );
+  }
 
+  private validateResponse<T>(rawText: string, schema: z.ZodType<T>): T {
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(stripJsonFences(rawText));
@@ -251,7 +277,7 @@ export class SdkGeminiAdapter implements GeminiAdapter {
       );
     }
 
-    let validated = req.schema.safeParse(parsedJson);
+    let validated = schema.safeParse(parsedJson);
     if (
       !validated.success &&
       Array.isArray(parsedJson) &&
@@ -260,7 +286,7 @@ export class SdkGeminiAdapter implements GeminiAdapter {
       typeof parsedJson[0] === 'object' &&
       !Array.isArray(parsedJson[0])
     ) {
-      const unwrapped = req.schema.safeParse(parsedJson[0]);
+      const unwrapped = schema.safeParse(parsedJson[0]);
       if (unwrapped.success) {
         validated = unwrapped;
       }
@@ -272,10 +298,6 @@ export class SdkGeminiAdapter implements GeminiAdapter {
       );
     }
 
-    return {
-      model: resolvedModel,
-      output: validated.data,
-      tokenUsage,
-    };
+    return validated.data;
   }
 }
