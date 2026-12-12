@@ -809,16 +809,14 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
           targetDate: '2026-12-29',
         })
         .returning();
-      await db.db
-        .insert(tables.dsaProblems)
-        .values({
-          sheetId: sheet.id,
-          problemCode: 'TWO',
-          section: 'Arrays',
-          position: 1,
-          title: 'Two Sum',
-          sourceUrl: 'https://leetcode.com/problems/two-sum/',
-        });
+      await db.db.insert(tables.dsaProblems).values({
+        sheetId: sheet.id,
+        problemCode: 'TWO',
+        section: 'Arrays',
+        position: 1,
+        title: 'Two Sum',
+        sourceUrl: 'https://leetcode.com/problems/two-sum/',
+      });
       const [person] = await db.db
         .insert(tables.people)
         .values({ name: 'Taylor' })
@@ -853,6 +851,31 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
       expect(await db.db.select().from(tables.socialPlans)).toMatchObject([
         { scheduledDate: '2026-12-16', description: 'Coffee' },
       ]);
+    },
+  );
+  (live ? it.skip : it)(
+    'preserves unfinished pre-upgrade requests without replaying their writes',
+    async () => {
+      const [legacy] = await db.db
+        .insert(tables.hagenRuns)
+        .values({
+          trigger: 'free_text',
+          originalRequest: 'Add three Engineering Mechanics lectures',
+          contextCutoff: TODAY,
+          preparedRequest: { prepared: true },
+          status: 'queued',
+          attemptCount: 1,
+        })
+        .returning();
+      model.steps = [burst(3), finish()];
+      await hagen.tickWorker();
+      const { run } = await hagen.getRunStatus(legacy.id);
+      expect(run).toMatchObject({
+        status: 'failed',
+        errorCategory: 'legacy_run',
+      });
+      expect(model.steps).toHaveLength(2);
+      expect(await count()).toBe(1);
     },
   );
 });

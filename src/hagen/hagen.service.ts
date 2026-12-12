@@ -99,6 +99,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         trigger: input.trigger,
         originalRequest: input.originalRequest,
         preparedRequest: {
+          engine: 'tool_agent',
           targetDates: input.targetDates ?? null,
           chapterId: input.chapterId ?? null,
         },
@@ -638,6 +639,36 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
     const leaseToken = run.leaseToken;
 
     try {
+      // The old intent worker could write before saving its prepared request.
+      // Its unfinished turns cannot be safely replayed by the tool agent.
+      if (
+        run.trigger !== 'chapter_completed' &&
+        run.preparedRequest?.engine !== 'tool_agent' &&
+        !run.contextRefs?.agent
+      ) {
+        await this.database.db
+          .update(hagenRuns)
+          .set({
+            status: 'failed',
+            lastStep: 'legacy_run_preserved',
+            errorCategory: 'legacy_run',
+            sanitizedError:
+              'This request started under an older Hagen version. Check existing progress before sending it again.',
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            nextRetryAt: null,
+            updatedAt: this.clock.now(),
+          })
+          .where(
+            and(
+              eq(hagenRuns.id, run.id),
+              eq(hagenRuns.leaseToken, leaseToken),
+              eq(hagenRuns.status, 'running'),
+            ),
+          );
+        return;
+      }
+
       // Structured-event path: reuse Phase 3's revision proposal without prompt rewrite
       if (run.trigger === 'chapter_completed') {
         const chapterId = (run.preparedRequest as { chapterId?: string } | null)
