@@ -11,6 +11,7 @@ export type HagenIntentKind =
   | 'free_day'
   | 'reorder_chapters'
   | 'update_ce_targets'
+  | 'pace_forecast'
   | 'select_proposal_option'
   | 'social_person_query'
   | 'general_advice'
@@ -25,6 +26,11 @@ export interface InterpretedHagenIntent {
   beforeTarget?: string | null;
   lectureCount?: number | null;
   problemCount?: number | null;
+  dailyRate?: number | null;
+  assignmentKind?: 'lectures' | 'practice' | 'revision' | null;
+  oldResourceText?: string | null;
+  itemRangeUpdate?: string | null;
+  resourceNameUpdate?: string | null;
   observationNote: string | null;
   examQuery: 'ssc_je' | 'gate_psu' | 'ese' | null;
   optionIndex: number | null;
@@ -44,6 +50,7 @@ export const llmIntentSchema = z.object({
     'free_day',
     'reorder_chapters',
     'update_ce_targets',
+    'pace_forecast',
     'select_proposal_option',
     'social_person_query',
     'general_advice',
@@ -55,6 +62,11 @@ export const llmIntentSchema = z.object({
   beforeTarget: z.string().nullable().optional(),
   lectureCount: z.number().int().min(0).max(500).nullable().optional(),
   problemCount: z.number().int().min(0).max(2000).nullable().optional(),
+  dailyRate: z.number().min(0.1).max(200).nullable().optional(),
+  assignmentKind: z.enum(['lectures', 'practice', 'revision']).nullable().optional(),
+  oldResourceText: z.string().nullable().optional(),
+  itemRangeUpdate: z.string().nullable().optional(),
+  resourceNameUpdate: z.string().nullable().optional(),
   observationNote: z.string().nullable().optional(),
   examQuery: z.enum(['ssc_je', 'gate_psu', 'ese']).nullable().optional(),
   optionIndex: z.number().int().min(0).max(5).nullable().optional(),
@@ -366,7 +378,72 @@ export function classifyHagenIntentDeterministic(params: {
     };
   }
 
-  // 5c. Edit CE chapter lecture / problem target counts
+  // 5b-pace. Pace forecast ("if i complete 4 lectures a day when will i complete it")
+  const paceMatch =
+    /\b(\d+(?:\.\d+)?)\s+(lectures?|problems?|questions?|pyqs?|dpp)\s*(?:a|per|\/)\s*day\b/i.exec(
+      lower,
+    );
+  if (
+    paceMatch &&
+    /\b(when|complete|finish|done|take|days|how long|by when)\b/i.test(lower)
+  ) {
+    const dailyRate = Number.parseFloat(paceMatch[1]);
+    const unit = paceMatch[2].toLowerCase();
+    const assignmentKind = unit.startsWith('lec') ? 'lectures' : 'practice';
+    const forMatch = /\b(?:for|in|of)\s+([a-z0-9\s&-]+?)(?:\s+(?:when|if|at|\d+|please|$))/i.exec(
+      text,
+    );
+    return {
+      intent: 'pace_forecast',
+      targetDates: [],
+      dateRange: null,
+      chapterQuery: forMatch?.[1]?.trim() || null,
+      dailyRate,
+      assignmentKind,
+      observationNote: null,
+      examQuery: null,
+      optionIndex: null,
+      personQuery: null,
+      confidence: 'high',
+    };
+  }
+
+  // 5c. Edit CE chapter lecture / problem target counts or resource names
+  const renameResourceMatch =
+    /\b(?:change|rename|edit|update|set|replace)\s+(?:(?:the\s+)?(?:name|resource|notes?|label|title)\s+(?:of\s+)?)?(.+?)\s+(?:to|with|as)\s+(.+?)(?:\s+(?:for|in)\s+([a-z0-9\s&-]+))?\s*$/i.exec(
+      text,
+    );
+  if (
+    renameResourceMatch &&
+    !/^\s*\d+\s+(?:lectures?|problems?|questions?)/i.test(renameResourceMatch[2]) &&
+    !/\b(friday|monday|tuesday|wednesday|thursday|saturday|sunday|\d{4}-\d{2}-\d{2})\b/i.test(
+      lower,
+    )
+  ) {
+    const oldText = renameResourceMatch[1].trim();
+    const newText = renameResourceMatch[2].trim();
+    const chap = renameResourceMatch[3]?.trim() || null;
+    const assignmentKind = /\b(practice|dpp|pyq|workbook)\b/i.test(oldText)
+      ? 'practice'
+      : /\brevision\b/i.test(oldText)
+        ? 'revision'
+        : 'lectures';
+    return {
+      intent: 'update_ce_targets',
+      targetDates: [],
+      dateRange: null,
+      chapterQuery: chap,
+      assignmentKind,
+      oldResourceText: oldText,
+      itemRangeUpdate: newText,
+      observationNote: null,
+      examQuery: null,
+      optionIndex: null,
+      personQuery: null,
+      confidence: 'high',
+    };
+  }
+
   const lecMatch = /\b(\d+)\s+lectures?\b/i.exec(lower);
   const probMatch = /\b(\d+)\s+(?:problems?|questions?|pyqs?|dpp)\b/i.exec(lower);
   if (

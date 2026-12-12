@@ -279,6 +279,21 @@ export class HagenContextService {
           chapterQuery: interpreted.chapterQuery,
           lectureCount: interpreted.lectureCount ?? null,
           problemCount: interpreted.problemCount ?? null,
+          assignmentKind: interpreted.assignmentKind ?? null,
+          oldResourceText: interpreted.oldResourceText ?? null,
+          itemRangeUpdate: interpreted.itemRangeUpdate ?? null,
+          resourceNameUpdate: interpreted.resourceNameUpdate ?? null,
+          inheritedChapterId: params.inheritedChapterId,
+          memories: memorySummary,
+        });
+
+      case 'pace_forecast':
+        return this.evaluatePaceForecastIntent({
+          originalRequest: params.originalRequest,
+          asOfDate: params.asOfDate,
+          chapterQuery: interpreted.chapterQuery,
+          dailyRate: interpreted.dailyRate ?? null,
+          assignmentKind: interpreted.assignmentKind ?? 'lectures',
           inheritedChapterId: params.inheritedChapterId,
           memories: memorySummary,
         });
@@ -1334,7 +1349,8 @@ export class HagenContextService {
           systemInstruction:
             'Classify the user planning request into a single JSON object. ' +
             'Use "reorder_chapters" when the user wants one chapter/subject scheduled before another (set firstTarget and beforeTarget). ' +
-            'Use "update_ce_targets" when the user wants to edit/set lecture or problem/question counts for a CE chapter (set chapterQuery, lectureCount, problemCount). ' +
+            'Use "update_ce_targets" when the user wants to edit/set lecture or problem counts OR rename/change a chapter resource/notes label (set chapterQuery, lectureCount, problemCount, assignmentKind, oldResourceText, itemRangeUpdate, resourceNameUpdate). ' +
+            'Use "pace_forecast" when the user asks when they will finish at a daily pace (e.g. "if I complete 4 lectures a day when will I finish", set dailyRate, assignmentKind, chapterQuery). ' +
             'Use "free_day" when the user wants to free or block dates (set targetDates as YYYY-MM-DD using asOfDate). ' +
             'Use "simulate_skip" for read-only what-if skip questions. ' +
             'Use "general_advice" for open-ended study, workload, priority, or status questions. ' +
@@ -1360,6 +1376,11 @@ export class HagenContextService {
               beforeTarget: { type: Type.STRING },
               lectureCount: { type: Type.INTEGER },
               problemCount: { type: Type.INTEGER },
+              dailyRate: { type: Type.NUMBER },
+              assignmentKind: { type: Type.STRING },
+              oldResourceText: { type: Type.STRING },
+              itemRangeUpdate: { type: Type.STRING },
+              resourceNameUpdate: { type: Type.STRING },
               observationNote: { type: Type.STRING },
               examQuery: { type: Type.STRING },
               optionIndex: { type: Type.INTEGER },
@@ -1398,6 +1419,11 @@ export class HagenContextService {
           beforeTarget: parsed.beforeTarget ?? null,
           lectureCount: parsed.lectureCount ?? null,
           problemCount: parsed.problemCount ?? null,
+          dailyRate: parsed.dailyRate ?? null,
+          assignmentKind: parsed.assignmentKind ?? null,
+          oldResourceText: parsed.oldResourceText ?? null,
+          itemRangeUpdate: parsed.itemRangeUpdate ?? null,
+          resourceNameUpdate: parsed.resourceNameUpdate ?? null,
           observationNote: parsed.observationNote ?? null,
           examQuery: parsed.examQuery ?? null,
           optionIndex: parsed.optionIndex ?? null,
@@ -1803,6 +1829,10 @@ export class HagenContextService {
     chapterQuery: string | null;
     lectureCount: number | null;
     problemCount: number | null;
+    assignmentKind?: 'lectures' | 'practice' | 'revision' | null;
+    oldResourceText?: string | null;
+    itemRangeUpdate?: string | null;
+    resourceNameUpdate?: string | null;
     inheritedChapterId?: string | null;
     memories: Array<{ kind: string; scope: string; content: string }>;
   }): Promise<EvaluatedHagenContext> {
@@ -1956,6 +1986,56 @@ export class HagenContextService {
       }
     }
 
+    if (params.itemRangeUpdate || params.resourceNameUpdate) {
+      const currentPassAssignments = detail.assignments.filter(
+        (a) => a.passNumber === detail.currentPass,
+      );
+      const oldLower = params.oldResourceText?.toLowerCase().trim() ?? '';
+      let target =
+        oldLower
+          ? currentPassAssignments.find(
+              (a) =>
+                (a.itemRange && a.itemRange.toLowerCase().includes(oldLower)) ||
+                a.resourceName.toLowerCase().includes(oldLower),
+            )
+          : undefined;
+      if (!target && params.assignmentKind === 'lectures') {
+        target = lectureAssignments[0];
+      } else if (!target && params.assignmentKind === 'practice') {
+        target = practiceAssignments[0];
+      } else if (!target && params.assignmentKind === 'revision') {
+        target = currentPassAssignments.find((a) => a.kind === 'revision');
+      }
+      if (!target) {
+        target = lectureAssignments[0] ?? currentPassAssignments[0];
+      }
+
+      if (target) {
+        try {
+          await this.ceService.updateAssignment(target.id, {
+            itemRange: params.itemRangeUpdate ?? undefined,
+            resourceName: params.resourceNameUpdate ?? undefined,
+          });
+          if (params.itemRangeUpdate) {
+            changes.push(
+              `${target.resourceName} notes "${target.itemRange ?? ''}" -> "${params.itemRangeUpdate}"`,
+            );
+          }
+          if (params.resourceNameUpdate) {
+            changes.push(
+              `resource "${target.resourceName}" -> "${params.resourceNameUpdate}"`,
+            );
+          }
+        } catch (err) {
+          errors.push(
+            err instanceof Error ? err.message : 'Failed to update resource.',
+          );
+        }
+      } else {
+        errors.push(`No matching assignment found for ${chapter.title}.`);
+      }
+    }
+
     const summaryText =
       changes.length > 0
         ? `Updated ${chapter.title} (${chapter.subject}): ${changes.join(', ')}.${errors.length > 0 ? ` Note: ${errors.join(' ')}` : ''}`
@@ -1995,6 +2075,195 @@ export class HagenContextService {
         },
         changes,
         errors,
+        memories: params.memories,
+      },
+      contextRefs: {
+        asOfDate: params.asOfDate,
+        chapterId: chapter.id,
+      },
+    };
+  }
+
+  private async evaluatePaceForecastIntent(params: {
+    originalRequest: string;
+    asOfDate: LocalDate;
+    chapterQuery: string | null;
+    dailyRate: number | null;
+    assignmentKind: 'lectures' | 'practice' | 'revision';
+    inheritedChapterId?: string | null;
+    memories: Array<{ kind: string; scope: string; content: string }>;
+  }): Promise<EvaluatedHagenContext> {
+    const allChapters = await this.ceService.listChapters();
+    const query = params.chapterQuery?.toLowerCase().trim() ?? '';
+
+    let chapter = params.inheritedChapterId
+      ? allChapters.find((c) => c.id === params.inheritedChapterId)
+      : undefined;
+
+    if (!chapter && query) {
+      chapter =
+        allChapters.find(
+          (c) =>
+            c.code.toLowerCase() === query ||
+            c.title.toLowerCase() === query ||
+            c.title.toLowerCase().includes(query) ||
+            query.includes(c.title.toLowerCase()),
+        ) ??
+        allChapters.find(
+          (c) =>
+            c.subject.toLowerCase().includes(query) ||
+            query.includes(c.subject.toLowerCase()),
+        );
+    }
+
+    if (!chapter) {
+      const ceHome = await this.ceService.getHomeReadModel();
+      if (ceHome.currentChapter) {
+        chapter = allChapters.find((c) => c.id === ceHome.currentChapter?.id);
+      }
+    }
+
+    if (!chapter) {
+      return {
+        intent: 'pace_forecast',
+        targetDates: [],
+        dateRange: null,
+        basePlanVersionId: null,
+        factRevision: null,
+        needsClarification: true,
+        clarificationQuestion: 'Which CE chapter are you asking about?',
+        alreadyFree: false,
+        missingPlan: false,
+        readOnlySimulation: true,
+        singleOptionReason: null,
+        deterministicSummary: null,
+        deterministicRecommendation: null,
+        undoAction: null,
+        selectedOptionPreview: null,
+        chapterId: null,
+        options: [],
+        compactContext: { intent: 'pace_forecast', asOfDate: params.asOfDate },
+        contextRefs: { asOfDate: params.asOfDate },
+      };
+    }
+
+    const detail = await this.ceService.getChapterDetail(chapter.id);
+    const assignment =
+      detail.assignments.find(
+        (a) =>
+          a.passNumber === detail.currentPass &&
+          (params.assignmentKind === 'lectures'
+            ? a.kind === 'lectures'
+            : a.kind !== 'lectures'),
+      ) ?? detail.assignments[0];
+
+    if (!assignment) {
+      return {
+        intent: 'pace_forecast',
+        targetDates: [],
+        dateRange: null,
+        basePlanVersionId: null,
+        factRevision: null,
+        needsClarification: false,
+        clarificationQuestion: null,
+        alreadyFree: false,
+        missingPlan: false,
+        readOnlySimulation: true,
+        singleOptionReason: null,
+        deterministicSummary: `No ${params.assignmentKind} assignment found on ${chapter.title}.`,
+        deterministicRecommendation: null,
+        undoAction: null,
+        selectedOptionPreview: null,
+        chapterId: chapter.id,
+        options: [],
+        compactContext: {
+          intent: 'pace_forecast',
+          asOfDate: params.asOfDate,
+          chapterTitle: chapter.title,
+        },
+        contextRefs: { asOfDate: params.asOfDate, chapterId: chapter.id },
+      };
+    }
+
+    const remaining = Math.max(0, assignment.targetCount - assignment.completedCount);
+    const rate = params.dailyRate && params.dailyRate > 0 ? params.dailyRate : 1;
+    const studyDaysNeeded = remaining === 0 ? 0 : Math.ceil(remaining / rate);
+
+    let projectedFinish = params.asOfDate;
+    if (studyDaysNeeded > 0) {
+      const horizonEnd = addDays(params.asOfDate, Math.max(45, studyDaysNeeded * 2 + 7));
+      const cal = await this.planningService
+        .getCalendar({
+          from: params.asOfDate,
+          to: horizonEnd,
+          privacy: false,
+        })
+        .catch(() => null);
+
+      const studyDates = (cal?.days ?? [])
+        .filter((d) => d.capacityUnits > 0 && d.purpose !== 'contingency')
+        .map((d) => d.date);
+
+      if (studyDates.length >= studyDaysNeeded) {
+        projectedFinish = studyDates[studyDaysNeeded - 1];
+      } else {
+        projectedFinish = addDays(params.asOfDate, studyDaysNeeded - 1);
+      }
+    }
+
+    const deadlineNote = chapter.approvedDeadline
+      ? projectedFinish <= chapter.approvedDeadline
+        ? `That finishes on or before your approved deadline (${chapter.approvedDeadline}).`
+        : `That slips past your approved deadline (${chapter.approvedDeadline}).`
+      : '';
+
+    const summaryText =
+      remaining === 0
+        ? `${chapter.title} (${assignment.resourceName}) is already at ${assignment.completedCount}/${assignment.targetCount}.`
+        : `For ${chapter.title} (${assignment.resourceName}), you have ${remaining} remaining (${assignment.completedCount}/${assignment.targetCount}). At ${rate}/day, that takes ${studyDaysNeeded} study day${studyDaysNeeded === 1 ? '' : 's'} — finishing around ${projectedFinish} (starting ${params.asOfDate}). ${deadlineNote}`.trim();
+
+    return {
+      intent: 'pace_forecast',
+      targetDates: [projectedFinish],
+      dateRange: null,
+      basePlanVersionId: null,
+      factRevision: null,
+      needsClarification: false,
+      clarificationQuestion: null,
+      alreadyFree: false,
+      missingPlan: false,
+      readOnlySimulation: true,
+      singleOptionReason: null,
+      deterministicSummary: summaryText,
+      deterministicRecommendation: chapter.approvedDeadline
+        ? projectedFinish <= chapter.approvedDeadline
+          ? 'Keep this pace and log each session as you go.'
+          : 'Increase daily pace slightly or ask Hagen to review the chapter deadline.'
+        : 'Log sessions as you go to keep the forecast current.',
+      undoAction: null,
+      selectedOptionPreview: null,
+      chapterId: chapter.id,
+      options: [],
+      compactContext: {
+        asOfDate: params.asOfDate,
+        intent: 'pace_forecast',
+        chapter: {
+          id: chapter.id,
+          code: chapter.code,
+          title: chapter.title,
+          subject: chapter.subject,
+          approvedDeadline: chapter.approvedDeadline,
+        },
+        assignment: {
+          resourceName: assignment.resourceName,
+          itemRange: assignment.itemRange,
+          completedCount: assignment.completedCount,
+          targetCount: assignment.targetCount,
+          remaining,
+        },
+        dailyRate: rate,
+        studyDaysNeeded,
+        projectedFinish,
         memories: params.memories,
       },
       contextRefs: {
