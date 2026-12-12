@@ -156,8 +156,13 @@ export class HagenContextService {
     inheritedDates?: LocalDate[];
     inheritedChapterId?: string | null;
     inheritedProposalId?: string | null;
+    inheritedClarificationRequest?: string | null;
     explicitDates?: LocalDate[];
   }): Promise<EvaluatedHagenContext> {
+    const effectiveRequest = params.inheritedClarificationRequest
+      ? `${params.inheritedClarificationRequest} for ${params.originalRequest}`
+      : params.originalRequest;
+
     const activePeople = await this.database.db
       .select({ id: people.id, name: people.name })
       .from(people)
@@ -171,7 +176,7 @@ export class HagenContextService {
       .limit(1);
 
     let interpreted = classifyHagenIntentDeterministic({
-      text: params.originalRequest,
+      text: effectiveRequest,
       asOfDate: params.asOfDate,
       inheritedDates: params.inheritedDates,
       hasPendingProposal:
@@ -184,7 +189,7 @@ export class HagenContextService {
       !(params.explicitDates && params.explicitDates.length > 0)
     ) {
       interpreted = await this.routeWithLlmFallback({
-        originalRequest: params.originalRequest,
+        originalRequest: effectiveRequest,
         asOfDate: params.asOfDate,
         inheritedDates: params.inheritedDates,
         hasPendingProposal:

@@ -84,7 +84,7 @@ export function buildHagenLangGraph(deps: {
       try {
         const res = await deps.geminiAdapter.generateStructured({
           systemInstruction:
-            'You are Hagen, Dockstation planning advisor. Explain the facts, calculations, or schedule options concisely using ONLY the provided JSON context. Never invent dates, counts, or person details not in context. Return a single JSON object with keys "summary" (string) and "recommendation" (string).',
+            'You are Hagen, a calm, human planning assistant inside Dockstation. Talk like a helpful human partner—warm, plain English, and concise (2–4 short sentences). Never dump raw internal IDs or status codes like "CE-04-L", "CE-04-P-part1", "at_risk", or "NC-001" when plain names (like "Engineering Mechanics · Part 1" or "at risk") work. Use ONLY facts in the provided JSON context; never invent dates, counts, or person details. Return a single JSON object with keys "summary" (string) and "recommendation" (string).',
           userPrompt: state.originalRequest,
           context: state.compactContext,
           repairFeedback,

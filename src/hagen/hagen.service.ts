@@ -560,6 +560,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         let inheritedDates: string[] = [];
         let inheritedChapterId: string | null = null;
         let inheritedProposalId: string | null = null;
+        let inheritedClarificationRequest: string | null = null;
         if (run.parentRunId) {
           const [parentRun] = await this.database.db
             .select()
@@ -573,6 +574,20 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           inheritedDates =
             parentPrep?.evaluated?.targetDates ?? parentPrep?.targetDates ?? [];
           inheritedChapterId = parentPrep?.evaluated?.chapterId ?? null;
+          if (!inheritedChapterId && parentRun?.parentRunId) {
+            const [grandParent] = await this.database.db
+              .select({ preparedRequest: hagenRuns.preparedRequest })
+              .from(hagenRuns)
+              .where(eq(hagenRuns.id, parentRun.parentRunId))
+              .limit(1);
+            const gpPrep = grandParent?.preparedRequest as {
+              evaluated?: EvaluatedHagenContext;
+            } | null;
+            inheritedChapterId = gpPrep?.evaluated?.chapterId ?? null;
+          }
+          if (parentPrep?.evaluated?.needsClarification && parentRun?.originalRequest) {
+            inheritedClarificationRequest = parentRun.originalRequest;
+          }
           const [parentProp] = await this.database.db
             .select({ id: hagenProposals.id })
             .from(hagenProposals)
@@ -588,6 +603,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           inheritedDates,
           inheritedChapterId,
           inheritedProposalId,
+          inheritedClarificationRequest,
           explicitDates: savedPrep?.targetDates ?? undefined,
         });
 

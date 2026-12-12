@@ -444,6 +444,37 @@ export function classifyHagenIntentDeterministic(params: {
     };
   }
 
+  // 5c-2. Natural source/provider update ("those lecture 38 were from nptel", "lectures are from NPTEL")
+  const sourceFromMatch =
+    /\b(?:those\s+)?(?:lectures?|practice|problems?|notes?|workbook)\s*(?:\d+\s*)?(?:are|were|is)\s+(?:from\s+)?([a-z0-9][a-z0-9\s.&+-]{1,60}?)(?:\s+(?:for|in)\s+([a-z0-9\s&-]+))?\s*$/i.exec(
+      text,
+    );
+  if (
+    sourceFromMatch &&
+    !/\b(done|finished|completed|pending|remaining|left|due|scheduled)\b/i.test(
+      lower,
+    )
+  ) {
+    const newSource = sourceFromMatch[1].trim();
+    const chap = sourceFromMatch[2]?.trim() || null;
+    const assignmentKind = /\b(practice|problems?|workbook|dpp|pyq)\b/i.test(lower)
+      ? 'practice'
+      : 'lectures';
+    return {
+      intent: 'update_ce_targets',
+      targetDates: [],
+      dateRange: null,
+      chapterQuery: chap,
+      assignmentKind,
+      itemRangeUpdate: newSource,
+      observationNote: null,
+      examQuery: null,
+      optionIndex: null,
+      personQuery: null,
+      confidence: 'high',
+    };
+  }
+
   const lecMatch = /\b(\d+)\s+lectures?\b/i.exec(lower);
   const probMatch = /\b(\d+)\s+(?:problems?|questions?|pyqs?|dpp)\b/i.exec(lower);
   if (
