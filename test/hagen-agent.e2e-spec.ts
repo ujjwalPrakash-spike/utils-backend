@@ -585,27 +585,56 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
   });
 
   (live ? it.skip : it)(
-    'preserves a committed increment while a rate-limited model call retries',
+    'stops rate-limited work, rejects new submissions, and preserves committed actions',
     async () => {
+      let queuedId: string | undefined;
+      const key = randomUUID();
+      const request = 'Add 3 more lectures in Engineering Mechanics';
       const result = await turns(
-        'Add 3 more lectures in Engineering Mechanics',
+        request,
         [
           find(),
           detail(),
           burst(3),
-          new GeminiAdapterError('rate_limit', 'Fixture rate limit', 17_000),
+          async () => {
+            const queued = await hagen.createRun({
+              trigger: 'free_text',
+              originalRequest: 'Move CE prep up a week',
+              runInline: false,
+            });
+            queuedId = queued.run.id;
+            throw new GeminiAdapterError('rate_limit', 'Fixture rate limit', 17_000);
+          },
         ],
+        { key },
       );
-      expect(result.run.status).toBe('retry_wait');
+      expect(result.run).toMatchObject({
+        status: 'failed',
+        errorCategory: 'rate_limit',
+        validatedOutput: {
+          receipts: [expect.objectContaining({ operation: 'log_study_session' })],
+        },
+      });
       expect(Date.parse(String(result.run.nextRetryAt)) - clock.millis).toBe(
         17_000,
       );
+      await expect(turns('Delay the coding assignment', [])).rejects.toMatchObject({
+        status: 429,
+        response: { retryAt: new Date(clock.millis + 17_000).toISOString() },
+      });
+      expect((await turns(request, [], { key })).run.id).toBe(result.run.id);
+      expect(await db.db.select().from(tables.hagenRuns)).toHaveLength(2);
+      expect(await hagen.tickWorker()).toBe(false);
+      expect((await hagen.getRunStatus(queuedId!)).run).toMatchObject({
+        status: 'failed',
+        attemptCount: 0,
+        errorCategory: 'rate_limit',
+      });
       expect(await count()).toBe(4);
       clock.millis += 17_001;
-      model.steps = [burst(3), finish()];
-      await hagen.tickWorker();
-      const final = await hagen.getRunStatus(result.run.id);
-      receipt(final, 'log_study_session');
+      expect(await hagen.tickWorker()).toBe(false);
+      const fresh = await turns('What is my CE progress?', [finish('answered')]);
+      expect(fresh.run.status).toBe('completed');
       expect(await count()).toBe(4);
       expect(await db.db.select().from(tables.ceSessions)).toHaveLength(1);
     },
@@ -624,6 +653,53 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
       /different/,
     );
   });
+
+  (live ? it.skip : it)(
+    'replaces pending work with the newest request and leaves it alone on replay',
+    async () => {
+      const retrying = await turns('Older placement follow-up', [
+        new GeminiAdapterError('transient', 'Fixture service failure'),
+      ]);
+      expect(retrying.run.status).toBe('retry_wait');
+
+      const earlier = {
+        trigger: 'free_text' as const,
+        originalRequest: 'Old CE schedule request',
+        parentRunId: retrying.run.id,
+        clientRequestId: randomUUID(),
+        runInline: false,
+      };
+      const { run: queued } = await hagen.createRun(earlier);
+      const { run: latest } = await hagen.createRun({
+        trigger: 'free_text',
+        originalRequest: 'New placement schedule request',
+        parentRunId: queued.id,
+        runInline: false,
+      });
+
+      for (const older of [retrying.run, queued]) {
+        expect((await hagen.getRunStatus(older.id)).run).toMatchObject({
+          status: 'cancelled',
+          lastStep: 'superseded',
+        });
+      }
+      expect(await hagen.createRun(earlier)).toMatchObject({
+        idempotent: true,
+        run: { id: queued.id, status: 'cancelled' },
+      });
+
+      model.steps = [
+        (context) => {
+          expect(context.conversation).toEqual([]);
+          return finish('answered');
+        },
+      ];
+      expect(await hagen.tickWorker()).toBe(true);
+      expect((await hagen.getRunStatus(latest.id)).run.status).toBe('completed');
+      clock.millis += 60_000;
+      expect(await hagen.tickWorker()).toBe(false);
+    },
+  );
 
   (live ? it.skip : it)(
     'persists stale proposal status after refusing to approve it',

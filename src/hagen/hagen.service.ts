@@ -3,6 +3,7 @@ import {
   ConflictException,
   Inject,
   HttpException,
+  HttpStatus,
   Injectable,
   NotFoundException,
   OnModuleDestroy,
@@ -10,7 +11,7 @@ import {
 } from '@nestjs/common';
 import * as crypto from 'node:crypto';
 import { z } from 'zod';
-import { and, asc, desc, eq, gt, inArray, lte, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, lte, ne, or, sql } from 'drizzle-orm';
 import { ClockService } from '../common/clock.service';
 import { AppConfigService } from '../config/app-config.service';
 import { DatabaseService } from '../database/database.service';
@@ -45,6 +46,8 @@ import type {
   CreateHagenRunInput,
 } from './hagen.schemas';
 
+const queueLock = sql`SELECT pg_advisory_xact_lock(hashtext('dockstation.hagen.queue'))`;
+
 @Injectable()
 export class HagenService implements OnModuleInit, OnModuleDestroy {
   private readonly workerId = `worker-${crypto.randomUUID().slice(0, 8)}`;
@@ -52,7 +55,6 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
   private activeCount = 0;
   private readonly maxConcurrency = 1;
   private readonly maxRetryAttempts = 5;
-  private providerCooldownUntilMs = 0;
 
   constructor(
     private readonly database: DatabaseService,
@@ -80,6 +82,19 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
   }
 
   async createRun(input: CreateHagenRunInput) {
+    const cooldown = await this.getProviderCooldown(this.clock.now());
+    if (cooldown) {
+      const [existing] = input.clientRequestId
+        ? await this.database.db
+            .select()
+            .from(hagenRuns)
+            .where(eq(hagenRuns.clientRequestId, input.clientRequestId))
+            .limit(1)
+        : [];
+      if (existing) return this.replayRun(existing, input);
+      throw this.providerCooldownError(cooldown);
+    }
+
     if (input.parentRunId) {
       const [parent] = await this.database.db
         .select({ id: hagenRuns.id })
@@ -93,25 +108,46 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
     const currentVersion = await this.planningRepo.findCurrentPlanVersion();
     const asOfDate = this.clock.todayKolkata();
 
-    const [run] = await this.database.db
-      .insert(hagenRuns)
-      .values({
-        trigger: input.trigger,
-        originalRequest: input.originalRequest,
-        preparedRequest: {
-          engine: 'tool_agent',
-          targetDates: input.targetDates ?? null,
-          chapterId: input.chapterId ?? null,
-        },
-        contextCutoff: asOfDate,
-        inputVersion: currentVersion?.versionNumber ?? null,
-        parentRunId: input.parentRunId ?? null,
-        status: 'queued',
-        lastStep: 'accepted',
-        clientRequestId: input.clientRequestId ?? null,
-      })
-      .onConflictDoNothing({ target: hagenRuns.clientRequestId })
-      .returning();
+    const run = await this.database.db.transaction(async (tx) => {
+      await tx.execute(queueLock);
+      const [created] = await tx
+        .insert(hagenRuns)
+        .values({
+          trigger: input.trigger,
+          originalRequest: input.originalRequest,
+          preparedRequest: {
+            engine: 'tool_agent',
+            targetDates: input.targetDates ?? null,
+            chapterId: input.chapterId ?? null,
+          },
+          contextCutoff: asOfDate,
+          inputVersion: currentVersion?.versionNumber ?? null,
+          parentRunId: input.parentRunId ?? null,
+          status: 'queued',
+          lastStep: 'accepted',
+          clientRequestId: input.clientRequestId ?? null,
+        })
+        .onConflictDoNothing({ target: hagenRuns.clientRequestId })
+        .returning();
+
+      if (created) {
+        await tx
+          .update(hagenRuns)
+          .set({
+            status: 'cancelled',
+            lastStep: 'superseded',
+            sanitizedError: 'Replaced by a newer Hagen request.',
+            updatedAt: this.clock.now(),
+          })
+          .where(
+            and(
+              ne(hagenRuns.id, created.id),
+              inArray(hagenRuns.status, ['queued', 'retry_wait']),
+            ),
+          );
+      }
+      return created;
+    });
 
     if (!run) {
       const [existing] = await this.database.db
@@ -119,20 +155,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         .from(hagenRuns)
         .where(eq(hagenRuns.clientRequestId, input.clientRequestId!))
         .limit(1);
-      if (
-        existing.originalRequest !== input.originalRequest ||
-        existing.trigger !== input.trigger ||
-        existing.parentRunId !== (input.parentRunId ?? null) ||
-        JSON.stringify(existing.preparedRequest?.targetDates ?? null) !==
-          JSON.stringify(input.targetDates ?? null) ||
-        (existing.preparedRequest?.chapterId ?? null) !==
-          (input.chapterId ?? null)
-      ) {
-        throw new ConflictException(
-          'This request ID belongs to a different Hagen request.',
-        );
-      }
-      return { idempotent: true, ...(await this.getRunStatus(existing.id)) };
+      return this.replayRun(existing, input);
     }
 
     if (input.runInline) {
@@ -142,6 +165,22 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
     }
 
     return { idempotent: false, ...(await this.getRunStatus(run.id)) };
+  }
+
+  private async replayRun(existing: HagenRunRecord, input: CreateHagenRunInput) {
+    if (
+      existing.originalRequest !== input.originalRequest ||
+      existing.trigger !== input.trigger ||
+      existing.parentRunId !== (input.parentRunId ?? null) ||
+      JSON.stringify(existing.preparedRequest?.targetDates ?? null) !==
+        JSON.stringify(input.targetDates ?? null) ||
+      (existing.preparedRequest?.chapterId ?? null) !== (input.chapterId ?? null)
+    ) {
+      throw new ConflictException(
+        'This request ID belongs to a different Hagen request.',
+      );
+    }
+    return { idempotent: true, ...(await this.getRunStatus(existing.id)) };
   }
 
   async getRunStatus(runId: string) {
@@ -231,6 +270,9 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
   }
 
   async resumeCredentialPausedRun(runId: string) {
+    const cooldown = await this.getProviderCooldown(this.clock.now());
+    if (cooldown) throw this.providerCooldownError(cooldown);
+
     const [updated] = await this.database.db
       .update(hagenRuns)
       .set({
@@ -570,29 +612,33 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
 
   private async claimNextEligibleRun(): Promise<HagenRunRecord | null> {
     const now = this.clock.now();
-    if (
-      this.config.nodeEnv !== 'test' &&
-      now.getTime() < this.providerCooldownUntilMs
-    ) {
+    const cooldown = await this.getProviderCooldown(now);
+    if (cooldown) {
+      const message = this.providerCooldownMessage(cooldown);
+      await this.database.db
+        .update(hagenRuns)
+        .set({
+          status: 'failed',
+          errorCategory: 'rate_limit',
+          sanitizedError: message,
+          nextRetryAt: cooldown,
+          updatedAt: now,
+        })
+        .where(
+          or(
+            eq(hagenRuns.status, 'queued'),
+            and(
+              eq(hagenRuns.status, 'retry_wait'),
+              eq(hagenRuns.errorCategory, 'rate_limit'),
+            ),
+          ),
+        );
       return null;
     }
     const leaseExpiresAt = new Date(now.getTime() + this.config.hagenLeaseMs);
 
     return this.database.db.transaction(async (tx) => {
-      if (this.config.nodeEnv !== 'test') {
-        const [cooldown] = await tx
-          .select({ nextRetryAt: hagenRuns.nextRetryAt })
-          .from(hagenRuns)
-          .where(
-            and(
-              eq(hagenRuns.status, 'retry_wait'),
-              eq(hagenRuns.errorCategory, 'rate_limit'),
-              gt(hagenRuns.nextRetryAt, now),
-            ),
-          )
-          .limit(1);
-        if (cooldown) return null;
-      }
+      await tx.execute(queueLock);
       const candidates = await tx
         .select()
         .from(hagenRuns)
@@ -609,7 +655,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
             ),
           ),
         )
-        .orderBy(asc(hagenRuns.createdAt))
+        .orderBy(desc(hagenRuns.createdAt))
         .limit(1)
         .for('update', { skipLocked: true });
 
@@ -633,6 +679,41 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
 
       return claimed;
     });
+  }
+
+  private async getProviderCooldown(now: Date): Promise<Date | null> {
+    const [persisted] = await this.database.db
+      .select({ nextRetryAt: hagenRuns.nextRetryAt })
+      .from(hagenRuns)
+      .where(
+        and(
+          eq(hagenRuns.errorCategory, 'rate_limit'),
+          gt(hagenRuns.nextRetryAt, now),
+        ),
+      )
+      .orderBy(desc(hagenRuns.nextRetryAt))
+      .limit(1);
+    return persisted?.nextRetryAt ?? null;
+  }
+
+  private providerCooldownMessage(until: Date): string {
+    const time = new Intl.DateTimeFormat('en-IN', {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+      timeZone: 'Asia/Kolkata',
+    }).format(until);
+    return `Gemini rate limit reached. You can submit again after ${time} IST.`;
+  }
+
+  private providerCooldownError(until: Date): HttpException {
+    return new HttpException(
+      {
+        statusCode: HttpStatus.TOO_MANY_REQUESTS,
+        message: this.providerCooldownMessage(until),
+        retryAt: until.toISOString(),
+      },
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
   }
 
   private async executeClaimedRun(run: HagenRunRecord): Promise<void> {
@@ -744,13 +825,20 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
     const turns: Array<Record<string, unknown>> = [];
     const seen = new Set([run.id]);
     let parentId = run.parentRunId;
-    while (parentId && turns.length < 6 && !seen.has(parentId)) {
+    while (parentId && turns.length < 6 && seen.size <= 12 && !seen.has(parentId)) {
       seen.add(parentId);
       const [parent] = await this.database.db
         .select()
         .from(hagenRuns)
         .where(eq(hagenRuns.id, parentId));
       if (!parent) break;
+      parentId = parent.parentRunId;
+      if (
+        parent.lastStep === 'superseded' ||
+        (parent.status === 'cancelled' && parent.attemptCount === 0)
+      ) {
+        continue;
+      }
       const proposals = await this.database.db
         .select({
           id: hagenProposals.id,
@@ -779,7 +867,6 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
               : boundedJson(exchange.result.data, 1000),
         })),
       });
-      parentId = parent.parentRunId;
     }
     return turns.reverse();
   }
@@ -1309,7 +1396,32 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         return;
       }
 
-      if (err.category === 'transient' || err.category === 'rate_limit') {
+      if (err.category === 'rate_limit') {
+        const until = new Date(
+          now.getTime() + Math.max(15_000, err.retryAfterMs ?? 0),
+        );
+        await this.database.db
+          .update(hagenRuns)
+          .set({
+            status: sql`CASE WHEN ${hagenRuns.status} = 'cancelled' THEN 'cancelled' ELSE 'failed' END`,
+            errorCategory: 'rate_limit',
+            sanitizedError: this.providerCooldownMessage(until),
+            nextRetryAt: until,
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(hagenRuns.id, runId),
+              eq(hagenRuns.leaseToken, leaseToken),
+              inArray(hagenRuns.status, ['running', 'cancelled']),
+            ),
+          );
+        return;
+      }
+
+      if (err.category === 'transient') {
         const [curRow] = await this.database.db
           .select({ attemptCount: hagenRuns.attemptCount })
           .from(hagenRuns)
@@ -1344,11 +1456,6 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           this.config.hagenRetryBaseMs * Math.pow(2, Math.max(0, attempts - 2)),
         );
         const delayMs = Math.max(expDelayMs, err.retryAfterMs ?? 0);
-        if (err.category === 'rate_limit') {
-          this.providerCooldownUntilMs =
-            now.getTime() + Math.max(15_000, delayMs);
-        }
-
         await this.database.db
           .update(hagenRuns)
           .set({
