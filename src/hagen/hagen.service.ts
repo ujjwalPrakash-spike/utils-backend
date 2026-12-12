@@ -46,6 +46,8 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
   private pollTimer: NodeJS.Timeout | null = null;
   private activeCount = 0;
   private readonly maxConcurrency = 1;
+  private readonly maxRetryAttempts = 5;
+  private providerCooldownUntilMs = 0;
 
   constructor(
     private readonly database: DatabaseService,
@@ -437,6 +439,12 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
 
   private async claimNextEligibleRun(): Promise<HagenRunRecord | null> {
     const now = this.clock.now();
+    if (
+      this.config.nodeEnv !== 'test' &&
+      now.getTime() < this.providerCooldownUntilMs
+    ) {
+      return null;
+    }
     const leaseExpiresAt = new Date(now.getTime() + this.config.hagenLeaseMs);
 
     return this.database.db.transaction(async (tx) => {
@@ -961,10 +969,45 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       }
 
       if (err.category === 'transient' || err.category === 'rate_limit') {
-        const delayMs = Math.max(
-          this.config.hagenRetryBaseMs,
-          err.retryAfterMs ?? 0,
+        const [curRow] = await this.database.db
+          .select({ attemptCount: hagenRuns.attemptCount })
+          .from(hagenRuns)
+          .where(eq(hagenRuns.id, runId))
+          .limit(1);
+        const attempts = curRow?.attemptCount ?? 1;
+
+        if (attempts >= this.maxRetryAttempts) {
+          await this.database.db
+            .update(hagenRuns)
+            .set({
+              status: 'failed',
+              errorCategory: err.category,
+              sanitizedError: `Stopped after ${attempts} attempts (${err.category}). Please try again shortly.`,
+              nextRetryAt: null,
+              leaseOwner: null,
+              leaseExpiresAt: null,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(hagenRuns.id, runId),
+                eq(hagenRuns.leaseToken, leaseToken),
+                eq(hagenRuns.status, 'running'),
+              ),
+            );
+          return;
+        }
+
+        const expDelayMs = Math.min(
+          60_000,
+          this.config.hagenRetryBaseMs * Math.pow(2, Math.max(0, attempts - 2)),
         );
+        const delayMs = Math.max(expDelayMs, err.retryAfterMs ?? 0);
+        if (err.category === 'rate_limit') {
+          this.providerCooldownUntilMs =
+            now.getTime() + Math.max(15_000, delayMs);
+        }
+
         await this.database.db
           .update(hagenRuns)
           .set({

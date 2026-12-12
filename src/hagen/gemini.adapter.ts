@@ -139,13 +139,11 @@ export class SdkGeminiAdapter implements GeminiAdapter {
       ...(req.repairFeedback ? { repairFeedback: req.repairFeedback } : {}),
     });
 
-    const fallbackPool = [
-      model,
-      'gemini-3.5-flash',
-      'gemini-3.5-flash-lite',
-      'gemini-3.8-flash',
-    ];
-    const candidateModels = [...new Set(fallbackPool.filter(Boolean))];
+    const secondaryModel =
+      model === 'gemini-3.5-flash'
+        ? 'gemini-3.5-flash-lite'
+        : 'gemini-3.5-flash';
+    const candidateModels = [...new Set([model, secondaryModel].filter(Boolean))];
 
     let rawText = '';
     let resolvedModel = model;
@@ -195,7 +193,9 @@ export class SdkGeminiAdapter implements GeminiAdapter {
       } catch (err) {
         if (err instanceof GeminiAdapterError) {
           lastError = err;
-          if (err.category === 'credential') throw err;
+          if (err.category === 'credential' || err.category === 'rate_limit') {
+            throw err;
+          }
           continue;
         }
         const msg = err instanceof Error ? err.message : String(err);
@@ -230,12 +230,11 @@ export class SdkGeminiAdapter implements GeminiAdapter {
           lower.includes('resource_exhausted') ||
           lower.includes('quota')
         ) {
-          lastError = new GeminiAdapterError(
+          throw new GeminiAdapterError(
             'rate_limit',
             'Gemini rate limit exceeded.',
-            parseRetryAfterMs(err) ?? 5000,
+            parseRetryAfterMs(err) ?? 15000,
           );
-          continue;
         }
         lastError = new GeminiAdapterError(
           'transient',
