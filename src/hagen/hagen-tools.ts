@@ -296,6 +296,7 @@ export class HagenTools {
     bulkScope?: z.output<typeof bulkScopeSchema>,
     dueRange?: { from?: string; to?: string },
     openedDates?: NonNullable<HagenOptionSummary['openedDates']>,
+    keepAvailability = false,
   ) {
     const current = await this.plans.findCurrentPlanVersion();
     expect(current, 'There is no active Current Plan.');
@@ -774,6 +775,61 @@ export class HagenTools {
             ],
           }
         : undefined;
+    if (
+      !proposal &&
+      propose &&
+      !keepAvailability &&
+      !openedDates?.length &&
+      change.type === 'chapter_deadline' &&
+      best.target &&
+      chapterBlockers.length
+    ) {
+      const deadline = best.target;
+      const candidates = input.capacities
+        .filter(
+          (slot) =>
+            slot.date >= asOf &&
+            slot.date <= deadline &&
+            slot.purpose === 'unavailable' &&
+            slot.capacityUnits === 0,
+        )
+        .map(({ date }) => ({ date, capacityUnits: 1 }));
+      if (candidates.length && candidates.length <= 14) {
+        const alternative = await this.schedule(
+          change,
+          asOf,
+          true,
+          scopeLabel,
+          undefined,
+          undefined,
+          candidates,
+          true,
+        );
+        const option = alternative.proposal?.options[0];
+        if (option?.schedulerOutput) {
+          const scheduled = option.schedulerOutput.milestones;
+          const required = candidates.flatMap(({ date }) => {
+            const capacityUnits = scheduled.reduce(
+              (sum, row) => sum + (row.allocatedDays[date] ?? 0),
+              0,
+            );
+            return capacityUnits > 0 ? [{ date, capacityUnits }] : [];
+          });
+          if (required.length) {
+            option.openedDates = required;
+            option.label = `${option.label} and reopen ${required.length} ${required.length === 1 ? 'study date' : 'study dates'}`;
+            return {
+              data: {
+                ...alternative.data,
+                openedDates: required,
+                label: option.label,
+              },
+              proposal: alternative.proposal,
+            };
+          }
+        }
+      }
+    }
     return { data, proposal };
   }
 
@@ -1438,6 +1494,7 @@ export class HagenTools {
         z
           .object({
             chapterId: uuid,
+            keepAvailability: z.boolean().optional(),
             openStudyDates: z
               .array(
                 z
@@ -1471,7 +1528,10 @@ export class HagenTools {
           })
           .strict(),
         'Move only the identified CE chapter. Resolve and inspect it with find_chapters and get_chapter. Use date for an exact approved deadline, finishBy for a latest acceptable completion, shiftDays for a signed calendar-day shift of the approved deadline, or earliest=true for advice. Only include openStudyDates when the user explicitly gives both dates to reopen and study time for each (0.5 for a half study day or 1 for a full study day). It previews reopening those dates with the reschedule. Approval is required for changes.',
-        async ({ chapterId, objective, propose, openStudyDates }, ctx) => {
+        async (
+          { chapterId, objective, propose, openStudyDates, keepAvailability },
+          ctx,
+        ) => {
           const chapter = await this.ce.getChapterDetail(chapterId);
           const milestoneIds = chapterStudyIds(chapter);
           expect(
@@ -1491,6 +1551,7 @@ export class HagenTools {
             undefined,
             undefined,
             openStudyDates,
+            keepAvailability,
           );
         },
       ),

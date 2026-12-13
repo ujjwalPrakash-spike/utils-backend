@@ -668,6 +668,7 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
           use('reschedule_chapter', {
             chapterId: chapter.id,
             objective: { date: '2026-12-19' },
+            keepAvailability: true,
             propose: true,
           }),
           finish('answered', 'It cannot be moved before March.'),
@@ -678,19 +679,14 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
         'There is zero study capacity',
       );
       expect(blocked.run.validatedOutput?.summary).not.toContain('March');
-      const openStudyDates = [14, 15, 16, 17, 18, 19].map((day) => ({
-        date: `2026-12-${day}`,
-        capacityUnits: 1,
-      }));
       const result = await turns(
-        'Reopen 14 to 19 December at one study day each and move Engineering Mechanics to 19 December',
+        'for engineering mechanics set the deadline to 19th dec',
         [
           find(),
           detail(),
           use('reschedule_chapter', {
             chapterId: chapter.id,
             objective: { date: '2026-12-19' },
-            openStudyDates,
             propose: true,
           }),
           finish('approval_required'),
@@ -701,9 +697,18 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
           .map((move) => move.code)
           .sort(),
       ).toEqual(['ENG-1', 'ENG-PRACTICE', 'ENG-REVISION']);
-      expect(result.proposals[0]?.options[0]?.openedDates).toEqual(
-        openStudyDates,
-      );
+      const reopened = result.proposals[0]?.options[0]?.openedDates ?? [];
+      expect(reopened.length).toBeGreaterThan(0);
+      expect(reopened.length).toBeLessThan(13);
+      expect(
+        (
+          await planning.getCalendar({
+            from: TODAY,
+            to: '2026-12-19',
+            privacy: false,
+          })
+        ).days.every((day) => day.capacityUnits === 0),
+      ).toBe(true);
       expect((await ce.getChapterDetail(chapter.id)).approvedDeadline).toBe(
         '2026-12-23',
       );
