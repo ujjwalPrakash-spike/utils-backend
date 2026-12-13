@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 import * as crypto from 'node:crypto';
 import { z } from 'zod';
-import { and, desc, eq, gt, inArray, lte, ne, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, lte, ne, or, sql } from 'drizzle-orm';
 import { ClockService } from '../common/clock.service';
 import { AppConfigService } from '../config/app-config.service';
 import { DatabaseService } from '../database/database.service';
@@ -46,6 +46,32 @@ import type {
 } from './hagen.schemas';
 
 const queueLock = sql`SELECT pg_advisory_xact_lock(hashtext('dockstation.hagen.queue'))`;
+
+const schedulePreviewSchema = z.object({
+  label: z.string().optional(),
+  target: z.string().nullable().optional(),
+  newFinish: z.string().nullable().optional(),
+  daysGained: z.number().optional(),
+  remainingBufferDays: z.number().nullable().optional(),
+  bufferDaysConsumed: z.number().optional(),
+  feasible: z.boolean().optional(),
+  conflicts: z.array(z.string()).default([]),
+  movedMilestones: z
+    .array(
+      z.object({
+        code: z.string(),
+        fromDue: z.string(),
+        toDue: z.string(),
+      }),
+    )
+    .default([]),
+});
+const schedulePreviewTools = new Set([
+  'simulate_schedule',
+  'accelerate_ce',
+  'free_dates',
+  'reorder_chapters',
+]);
 
 @Injectable()
 export class HagenService implements OnModuleInit, OnModuleDestroy {
@@ -202,8 +228,102 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       .where(eq(hagenProposals.sourceRunId, run.id))
       .orderBy(desc(hagenProposals.createdAt));
 
+    return this.toConversationTurn(run, proposals);
+  }
+
+  async listConversations(offset: number) {
+    const pageSize = 30;
+    const { rows } = await this.database.db.execute<{
+      rootId: string;
+      runId: string;
+      title: string;
+      updatedAt: Date;
+      status: string;
+    }>(sql`
+      WITH RECURSIVE threads AS (
+        SELECT r.id, r.id AS root_id, r.updated_at, r.status,
+               r.trigger IN ('free_text', 'follow_up', 'weekly_briefing') AS visible
+        FROM hagen_runs r
+        WHERE NOT EXISTS (SELECT FROM hagen_runs p WHERE p.id = r.parent_run_id)
+        UNION ALL
+        SELECT child.id, parent.root_id, greatest(child.updated_at, parent.updated_at),
+               child.status, parent.visible OR child.trigger IN ('free_text', 'follow_up', 'weekly_briefing')
+        FROM hagen_runs child JOIN threads parent ON child.parent_run_id = parent.id
+      )
+      SELECT t.root_id AS "rootId", t.id AS "runId",
+             left(regexp_replace(trim(root.original_request), '[[:space:]]+', ' ', 'g'), 92) AS title,
+             t.updated_at AS "updatedAt", t.status
+      FROM threads t JOIN hagen_runs root ON root.id = t.root_id
+      WHERE t.visible AND NOT EXISTS (SELECT FROM hagen_runs child WHERE child.parent_run_id = t.id)
+      ORDER BY t.updated_at DESC, t.id DESC
+      LIMIT ${pageSize + 1} OFFSET ${offset}
+    `);
+    return {
+      conversations: rows.slice(0, pageSize),
+      nextOffset: rows.length > pageSize ? offset + pageSize : null,
+    };
+  }
+
+  async getConversation(runId: string) {
+    const { rows } = await this.database.db.execute<{ id: string }>(sql`
+      WITH RECURSIVE ancestry AS (
+        SELECT id, parent_run_id FROM hagen_runs WHERE id = ${runId}::uuid
+        UNION
+        SELECT p.id, p.parent_run_id FROM hagen_runs p
+        JOIN ancestry a ON a.parent_run_id = p.id
+      ) SELECT id FROM ancestry
+    `);
+    if (!rows.length) throw new NotFoundException('Conversation not found.');
+    const ids = rows.map(({ id }) => id);
+    const [runs, proposals] = await Promise.all([
+      this.database.db
+        .select()
+        .from(hagenRuns)
+        .where(inArray(hagenRuns.id, ids))
+        .orderBy(asc(hagenRuns.createdAt), asc(hagenRuns.id)),
+      this.database.db
+        .select()
+        .from(hagenProposals)
+        .where(inArray(hagenProposals.sourceRunId, ids))
+        .orderBy(desc(hagenProposals.createdAt)),
+    ]);
+    const proposalsByRun = new Map<string, typeof proposals>();
+    for (const proposal of proposals) {
+      const own = proposalsByRun.get(proposal.sourceRunId) ?? [];
+      own.push(proposal);
+      proposalsByRun.set(proposal.sourceRunId, own);
+    }
+    const byId = new Map(runs.map((run) => [run.id, run]));
+    const turns: Array<ReturnType<HagenService['toConversationTurn']>> = [];
+    const seen = new Set<string>();
+    let id: string | null = runId;
+    while (id && !seen.has(id)) {
+      const run = byId.get(id);
+      if (!run) break;
+      seen.add(id);
+      turns.push(this.toConversationTurn(run, proposalsByRun.get(id) ?? []));
+      id = run.parentRunId;
+    }
+    return { turns: turns.reverse() };
+  }
+
+  private toConversationTurn(
+    run: HagenRunRecord,
+    proposals: Array<typeof hagenProposals.$inferSelect>,
+  ) {
     const checkpoint = run.contextRefs?.agent as AgentCheckpoint | undefined;
     const verified = checkpoint && this.executionSummary(checkpoint);
+    const forecasts =
+      checkpoint?.exchanges.flatMap(({ call, result }) => {
+        if (
+          !schedulePreviewTools.has(call.name) ||
+          'error' in result ||
+          result.proposal
+        )
+          return [];
+        const parsed = schedulePreviewSchema.safeParse(result.data);
+        return parsed.success ? [parsed.data] : [];
+      }) ?? [];
     return {
       run: {
         id: run.id,
@@ -221,6 +341,19 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         sanitizedError: run.sanitizedError,
         model: run.model,
         tokenUsage: run.tokenUsage,
+        forecasts,
+        activity:
+          checkpoint?.exchanges.map(({ call, result }) => ({
+            tool: call.name,
+            status:
+              'error' in result
+                ? 'failed'
+                : result.proposal
+                  ? 'proposed'
+                  : result.changes?.length
+                    ? 'saved'
+                    : 'completed',
+          })) ?? [],
         validatedOutput:
           run.validatedOutput ??
           (checkpoint
@@ -232,7 +365,14 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         createdAt: run.createdAt,
         updatedAt: run.updatedAt,
       },
-      proposals,
+      proposals: proposals.map((proposal) => ({
+        ...proposal,
+        options: proposal.options.map((option) => {
+          const visible = { ...option };
+          delete visible.schedulerOutput;
+          return visible;
+        }),
+      })),
     };
   }
 
@@ -326,7 +466,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       const selected = (
         proposal.options as unknown as HagenOptionSummary[]
       ).find((option) => option.optionId === input.optionId);
-      if (!selected)
+      if (!selected && input.optionId !== 'dismiss')
         throw new BadRequestException('Option was not found on the proposal.');
 
       const [run] = await tx
@@ -429,12 +569,12 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         };
       };
 
-      if (selected.kind === 'keep_current') {
+      if (!selected || selected.kind === 'keep_current') {
         const [dismissed] = await tx
           .update(hagenProposals)
           .set({
             status: 'dismissed',
-            selectedOptionId: selected.optionId,
+            selectedOptionId: input.optionId,
             updatedAt: this.clock.now(),
           })
           .where(eq(hagenProposals.id, proposalId))

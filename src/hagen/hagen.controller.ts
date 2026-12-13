@@ -47,6 +47,18 @@ export class HagenController {
     );
   }
 
+  @Get('conversations')
+  listConversations(@Query('offset') offset: string | undefined) {
+    return this.hagenService.listConversations(
+      parseOrThrow(z.coerce.number().int().min(0).default(0), offset),
+    );
+  }
+
+  @Get('conversations/:runId')
+  getConversation(@Param('runId', new ParseUUIDPipe()) runId: string) {
+    return this.hagenService.getConversation(runId);
+  }
+
   @Get('runs/:id')
   getRunStatus(@Param('id', new ParseUUIDPipe()) runId: string) {
     return this.hagenService.getRunStatus(runId);

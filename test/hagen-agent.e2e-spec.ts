@@ -704,6 +704,54 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
     },
   );
 
+  (live ? it.skip : it)(
+    'reopens each stored branch with chronological turns and safe activity events',
+    async () => {
+      const root = await turns('Record my lectures', [
+        detail(),
+        burst(3),
+        finish(),
+      ]);
+      const first = await turns(
+        'How much remains?',
+        [detail(), finish('answered')],
+        { parentRunId: root.run.id },
+      );
+      const second = await turns(
+        'Explain the next step',
+        [finish('answered')],
+        { parentRunId: root.run.id },
+      );
+      const history = await hagen.listConversations(0);
+      expect(history.conversations).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            rootId: root.run.id,
+            runId: first.run.id,
+            title: 'Record my lectures',
+          }),
+          expect.objectContaining({
+            rootId: root.run.id,
+            runId: second.run.id,
+            title: 'Record my lectures',
+          }),
+        ]),
+      );
+      const reopened = await hagen.getConversation(first.run.id);
+      expect(reopened.turns.map((turn) => turn.run.id)).toEqual([
+        root.run.id,
+        first.run.id,
+      ]);
+      expect(reopened.turns[0].run.activity).toEqual([
+        { tool: 'get_chapter', status: 'completed' },
+        { tool: 'log_study_session', status: 'saved' },
+      ]);
+      expect(reopened.turns[0].run).not.toHaveProperty('contextRefs');
+      expect(reopened.turns[0].run.activity[1]).not.toHaveProperty('args');
+      receipt(reopened.turns[0], 'log_study_session');
+    },
+  );
+
   it('deduplicates repeated client submissions and refuses key reuse with a different request', async () => {
     const key = randomUUID();
     const text = 'Log three Engineering Mechanics lectures';
