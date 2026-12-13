@@ -127,3 +127,6 @@ export const completeRevisionSchema = z.object({
 });
 
 export type CompleteRevisionInput = z.infer<typeof completeRevisionSchema>;
+export const updateCeConfidenceSchema = z
+  .object({ confidence: z.number().int().min(1).max(5) })
+  .strict();

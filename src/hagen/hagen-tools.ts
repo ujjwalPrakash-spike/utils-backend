@@ -3,6 +3,7 @@ import { and, asc, eq, ilike, inArray, or, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 import * as ceSchemas from '../ce/ce.schemas';
 import { CeService } from '../ce/ce.service';
+import { AppConfigService } from '../config/app-config.service';
 import { DatabaseService } from '../database/database.service';
 import {
   ceAssignments,
@@ -40,11 +41,9 @@ import { calculate, calculationSchema } from './hagen-calculator';
 import type { HagenOptionSummary } from './hagen-proposal';
 import { HagenMemoryService } from './hagen-memory.service';
 import { createHagenMemorySchema } from './hagen.schemas';
-import {
-  inspectAgentSchema,
-  selectDomainRows,
-  selectSchema,
-} from './hagen-select';
+import { pythonInput, runPython } from './hagen-python';
+import { HagenReadDatabase } from './hagen-read-database';
+import { inspectAgentSchema, selectSchema } from './hagen-select';
 
 type Row = Record<string, unknown> & { id: string };
 type AuditedTable =
@@ -86,6 +85,7 @@ export type ToolContext = {
   asOf: string;
   key: string;
   results: unknown[];
+  signal?: AbortSignal;
 };
 type Tool = {
   description: string;
@@ -148,6 +148,8 @@ export class HagenTools {
     private readonly plans: PlanningRepository,
     private readonly weekly: WeeklyReviewService,
     private readonly memory: HagenMemoryService,
+    private readonly config: AppConfigService,
+    private readonly readDatabase: HagenReadDatabase,
   ) {}
 
   private async rows(
@@ -267,14 +269,26 @@ export class HagenTools {
       let candidate = simulatePlanChange(input, change, asOf, useReserve);
       if (change.type === 'chapter_deadline') {
         const { target, finish } = candidate;
-        if (!target || !finish || !candidate.output || finish >= target)
+        if (
+          !target ||
+          !finish ||
+          !candidate.output ||
+          finish >= target ||
+          'finishBy' in change.objective
+        )
           return candidate;
         // Find the latest usable allocation without moving any other work.
         let low = 1;
-        let high = Math.min(730, diffDays(asOf, target));
+        let high = diffDays(asOf, target);
         while (low <= high) {
           const offset = Math.floor((low + high) / 2);
-          const trial = simulatePlanChange(input, change, asOf, useReserve, offset);
+          const trial = simulatePlanChange(
+            input,
+            change,
+            asOf,
+            useReserve,
+            offset,
+          );
           if (trial.output && trial.finish && trial.finish <= target) {
             candidate = trial;
             if (trial.finish === target) return candidate;
@@ -333,7 +347,8 @@ export class HagenTools {
     const withReserve =
       !ordinary.output ||
       (change.type === 'chapter_deadline' &&
-        ordinary.target !== null && ordinary.finish !== ordinary.target) ||
+        ordinary.target !== null &&
+        ordinary.finish !== ordinary.target) ||
       (ordinary.target && ordinary.finish && ordinary.finish > ordinary.target)
         ? simulate(true)
         : null;
@@ -341,16 +356,65 @@ export class HagenTools {
       withReserve?.output &&
       (!ordinary.output ||
         (change.type === 'chapter_deadline' && ordinary.target
-          ? withReserve.finish === ordinary.target
+          ? Boolean(
+              withReserve.finish &&
+              ordinary.finish &&
+              (withReserve.finish <= ordinary.target ||
+                (ordinary.finish > ordinary.target &&
+                  withReserve.finish < ordinary.finish)),
+            )
           : withReserve.daysGained > ordinary.daysGained))
         ? withReserve
         : ordinary;
+    const targetMet =
+      best.target && best.finish && (best.output || !best.conflicts.length)
+        ? best.finish <= best.target
+        : null;
+    const approvedDeadline =
+      change.type === 'chapter_deadline' &&
+      targetMet &&
+      !('finishBy' in change.objective)
+        ? best.target
+        : null;
     const output = best.output;
+    let deadlineMilestoneId: string | undefined;
+    if (output && change.type === 'chapter_deadline' && approvedDeadline) {
+      const original =
+        input.milestones.find((row) => row.id === change.chapterMilestoneId) ??
+        input.milestones.filter((row) => change.milestoneIds.includes(row.id) &&
+          row.kind === 'study' && row.status !== 'completed' && row.status !== 'dropped' &&
+          row.remainingEstimateDays > 0)
+          .sort((a, b) => b.dueDate.localeCompare(a.dueDate))[0];
+      const chapterMilestone = output.milestones.find((row) => row.milestoneId === original?.id);
+      expect(
+        chapterMilestone && original,
+        'The proposed chapter schedule has no deadline milestone.',
+      );
+      deadlineMilestoneId = chapterMilestone.milestoneId;
+      const goal = input.goals.find((entry) => entry.id === original.goalId);
+      if (goal?.isProtected && approvedDeadline > goal.targetDate)
+        return {
+          data: {
+            chapter: scopeLabel,
+            oldFinish: best.oldFinish,
+            target: best.target,
+            newFinish: best.finish,
+            targetMet: false,
+            feasible: false,
+            conflicts: [
+              `The deadline must remain within the protected target of ${goal.targetDate}.`,
+            ],
+          },
+        };
+      chapterMilestone.dueDate = approvedDeadline;
+      chapterMilestone.moved ||= original.dueDate !== approvedDeadline;
+    }
     const datesFreed =
       change.type === 'free_dates' ? [...new Set(change.dates)] : [];
     const before = new Map(
       snapshot.schedules.map((row) => [row.milestoneId, row]),
     );
+    const titles = new Map(input.milestones.map((row) => [row.id, row.title]));
     const changed =
       output?.milestones.filter((item) => {
         const old = before.get(item.milestoneId)!;
@@ -365,29 +429,26 @@ export class HagenTools {
       const old = before.get(item.milestoneId)!;
       return {
         code: item.code,
+        title: titles.get(item.milestoneId),
         fromStart: old.startDate,
         fromDue: old.dueDate,
         toStart: item.startDate,
         toDue: item.dueDate,
       };
     });
-    const targetMet =
-      best.target && best.finish
-        ? change.type === 'chapter_deadline'
-          ? best.finish === best.target
-          : best.finish <= best.target
-        : null;
     const label =
       change.type === 'accelerate_ce'
         ? `Finish CE ${best.daysGained} day(s) earlier on ${best.finish}`
         : change.type === 'reorder'
           ? 'Apply the requested chapter order'
           : change.type === 'chapter_deadline'
-            ? `Move ${scopeLabel} to ${best.finish ?? 'a new deadline'}`
+            ? `Move ${scopeLabel} to ${approvedDeadline ?? best.finish ?? 'a new deadline'}`
             : `Free ${datesFreed.join(', ')}`;
     const canPropose = Boolean(
-      propose && output && changed.length &&
-        (change.type !== 'chapter_deadline' || targetMet === true),
+      propose &&
+      output &&
+      changed.length &&
+      (change.type !== 'chapter_deadline' || targetMet === true),
     );
     const data = {
       currentVersion: current.versionNumber,
@@ -395,6 +456,10 @@ export class HagenTools {
       ...(scopeLabel && { chapter: scopeLabel }),
       oldFinish: best.oldFinish,
       target: best.target,
+      ...(change.type === 'chapter_deadline' && {
+        approvedDeadline,
+        feasible: targetMet ?? Boolean(output),
+      }),
       newFinish: best.finish,
       daysGained: best.daysGained,
       targetMet,
@@ -402,12 +467,33 @@ export class HagenTools {
       movedMilestones,
       conflicts:
         change.type === 'chapter_deadline' && targetMet === false && output
-          ? [`The chapter cannot finish on ${best.target} with the available study days and fixed surrounding work. A feasible finish is ${best.finish}.`]
+          ? [
+              `The chapter cannot finish on ${best.target} with the available study days and fixed surrounding work. A feasible finish is ${best.finish}.`,
+            ]
           : best.conflicts,
       bufferDaysConsumed: output?.bufferDaysConsumed ?? 0,
       remainingBufferDays: output?.remainingBufferDays ?? null,
       approvalRequired: canPropose,
     };
+    const chapterSchedule =
+      change.type === 'chapter_deadline' &&
+      scopeLabel &&
+      best.oldFinish &&
+      best.target &&
+      best.finish
+        ? {
+            name: scopeLabel,
+            previousDeadline: best.oldFinish,
+            requestedDeadline: best.target,
+            approvedDeadline,
+            forecastFinish: best.finish,
+          }
+        : undefined;
+    if (change.type === 'chapter_deadline')
+      expect(
+        changed.every((row) => change.milestoneIds.includes(row.milestoneId)),
+        'The simulation would change work outside the requested chapter.',
+      );
     const proposal =
       canPropose && output
         ? {
@@ -423,6 +509,13 @@ export class HagenTools {
                 remainingBufferDays: output.remainingBufferDays,
                 protectedConflicts: [],
                 movedMilestones,
+                ...(chapterSchedule && { chapterSchedule }),
+                ...(change.type === 'chapter_deadline' && {
+                  chapterScope: {
+                    deadlineMilestoneId: deadlineMilestoneId ?? null,
+                    milestoneIds: change.milestoneIds,
+                  },
+                }),
                 schedulerOutput: output,
               },
             ],
@@ -440,8 +533,12 @@ export class HagenTools {
       ),
       query_database: read(
         selectSchema,
-        'Execute a parameterized read-only SQL SELECT. Projection, comparisons, text contains, ordering and pagination are supported. Returns rows and nextOffset. Unknown columns or invalid values are rejected. No SQL fragments, joins, functions or writes.',
-        (args) => selectDomainRows(this.database.db, args),
+        'Read domain rows with projection, comparisons, text contains, ordering and pagination. Use inspect_schema for fields and relationships. ' +
+          (this.readDatabase.relationalQueriesEnabled
+            ? 'Use join for one directly related table, table.field for joined fields, and countAs to count by the projected fields. '
+            : 'This installation exposes single-table reads. ') +
+          'Returns rows and nextOffset. SQL fragments and writes are unavailable.',
+        (args) => this.readDatabase.query(args),
       ),
       get_plan: read(
         z
@@ -571,6 +668,33 @@ export class HagenTools {
         empty,
         'Read the current CE focus chapter and readiness levels. A conversational reference can use focus only when no stronger relevant antecedent exists.',
         () => this.ce.getHomeReadModel(),
+      ),
+      set_chapter_confidence: tool(
+        ceSchemas.updateCeConfidenceSchema.extend({ chapterId: uuid }),
+        'Set the self-rated confidence of a resolved CE chapter to 1–5. This does not log a session or change completion or resource counts.',
+        async ({ chapterId, confidence }) => {
+          const { previous, updated } = await this.ce.setChapterConfidence(
+            chapterId,
+            confidence,
+          );
+          return {
+            data: {
+              chapter: updated.title,
+              confidence: updated.manualConfidence,
+            },
+            changes:
+              previous === updated
+                ? []
+                : [
+                    await this.change(
+                      ceChapters,
+                      'ce_chapters',
+                      updated,
+                      previous,
+                    ),
+                  ],
+          };
+        },
       ),
       log_study_session: tool(
         ceSchemas.logCeSessionSchema
@@ -1058,28 +1182,54 @@ export class HagenTools {
           ),
       ),
       reschedule_chapter: tool(
-        z.object({
-          chapterId: uuid,
-          objective: z.union([
-            z.object({ date: localDateSchema }).strict(),
-            z.object({ shiftDays: z.number().int().min(-365).max(365).refine((value) => value !== 0) }).strict(),
-            z.object({ earliest: z.literal(true) }).strict(),
-          ]),
-          propose: z.boolean(),
-        }).strict(),
-        'Move an identified CE chapter, and only that chapter. Use a local deadline date, a signed calendar-day shift relative to its approved deadline (negative for earlier), or earliest=true for advice. Resolve the chapter ID with find_chapters first. If the exact date cannot be met, returns a feasible alternative without a proposal. Approval is required for changes.',
+        z
+          .object({
+            chapterId: uuid,
+            objective: z.union([
+              z.object({ date: localDateSchema }).strict(),
+              z.object({ finishBy: localDateSchema }).strict(),
+              z
+                .object({
+                  shiftDays: z
+                    .number()
+                    .int()
+                    .min(-365)
+                    .max(365)
+                    .refine((value) => value !== 0),
+                })
+                .strict(),
+              z.object({ earliest: z.literal(true) }).strict(),
+            ]),
+            propose: z.boolean(),
+          })
+          .strict(),
+        'Move only the identified CE chapter. Resolve and inspect it with find_chapters and get_chapter. Use date for an exact approved deadline, finishBy for a latest acceptable completion, shiftDays for a signed calendar-day shift of the approved deadline, or earliest=true for advice. Approval is required for changes.',
         async ({ chapterId, objective, propose }, ctx) => {
           const chapter = await this.ce.getChapterDetail(chapterId);
           const linked = [
             chapter.milestoneId,
             ...chapter.assignments
-              .filter((row) => row.passNumber === chapter.currentPass && row.kind !== 'revision')
+              .filter(
+                (row) =>
+                  row.passNumber === chapter.currentPass &&
+                  row.kind !== 'revision',
+              )
               .map((row) => row.milestoneId),
           ];
-          const milestoneIds = [...new Set(linked.filter((id): id is string => !!id))];
-          expect(milestoneIds.length, 'This chapter has no linked study schedule.');
+          const milestoneIds = [
+            ...new Set(linked.filter((id): id is string => !!id)),
+          ];
+          expect(
+            milestoneIds.length,
+            'This chapter has no linked study schedule.',
+          );
           return this.schedule(
-            { type: 'chapter_deadline', milestoneIds, objective },
+            {
+              type: 'chapter_deadline',
+              milestoneIds,
+              chapterMilestoneId: chapter.milestoneId,
+              objective,
+            },
             ctx.asOf,
             propose,
             chapter.title,
@@ -1394,6 +1544,15 @@ export class HagenTools {
         'Execute an isolated stack program with at most 80 operations. Push numbers, arrays or {data: zero-based prior tool index, path: JSON field path}. Opcodes: add, subtract, multiply, divide, min, max, sum, mean, round, ceil, floor, days_between. Returns one finite result. Invalid paths or operands fail with no side effects.',
         ({ program }, ctx) => calculate(program, ctx.results),
       ),
+      ...(this.config.hagenPythonEnabled
+        ? {
+            run_python: read(
+              pythonInput,
+              'Run bounded Python standard-library analysis in an isolated worker. Use data for authorized input and assign JSON-compatible output to result. No network, live database access or changes. Use calculate for simple arithmetic.',
+              (args, ctx) => runPython(args, ctx.signal),
+            ),
+          }
+        : {}),
     };
   }
 }

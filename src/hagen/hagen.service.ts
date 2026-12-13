@@ -50,6 +50,8 @@ const queueLock = sql`SELECT pg_advisory_xact_lock(hashtext('dockstation.hagen.q
 const schedulePreviewSchema = z.object({
   label: z.string().optional(),
   target: z.string().nullable().optional(),
+  oldFinish: z.string().nullable().optional(),
+  approvedDeadline: z.string().nullable().optional(),
   newFinish: z.string().nullable().optional(),
   daysGained: z.number().optional(),
   remainingBufferDays: z.number().nullable().optional(),
@@ -60,6 +62,7 @@ const schedulePreviewSchema = z.object({
     .array(
       z.object({
         code: z.string(),
+        title: z.string().optional(),
         fromDue: z.string(),
         toDue: z.string(),
       }),
@@ -71,6 +74,7 @@ const schedulePreviewTools = new Set([
   'accelerate_ce',
   'free_dates',
   'reorder_chapters',
+  'reschedule_chapter',
 ]);
 
 @Injectable()
@@ -370,6 +374,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         options: proposal.options.map((option) => {
           const visible = { ...option };
           delete visible.schedulerOutput;
+          delete visible.chapterScope;
           return visible;
         }),
       })),
@@ -654,6 +659,38 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           throw new BadRequestException(
             'This option has no validated schedule.',
           );
+        if (selected.chapterScope) {
+          const { chapterScope: scope, chapterSchedule: objective } = selected;
+          const oldSchedules = new Map(
+            snapshot.schedules.map((row) => [row.milestoneId, row]),
+          );
+          const plannedDeadline = output.milestones.find(
+            (row) => row.milestoneId === scope.deadlineMilestoneId,
+          );
+          const preservesScope = output.milestones.every((row) => {
+            const old = oldSchedules.get(row.milestoneId);
+            return (
+              scope.milestoneIds.includes(row.milestoneId) ||
+              (old?.startDate === row.startDate &&
+                old.dueDate === row.dueDate &&
+                this.hashObject(old.allocatedDays) ===
+                  this.hashObject(row.allocatedDays))
+            );
+          });
+          if (
+            !objective ||
+            !preservesScope ||
+            objective.forecastFinish > objective.requestedDeadline ||
+            (objective.approvedDeadline &&
+              (!scope.deadlineMilestoneId ||
+                oldSchedules.get(scope.deadlineMilestoneId)?.dueDate !==
+                  objective.previousDeadline ||
+                plannedDeadline?.dueDate !== objective.approvedDeadline))
+          )
+            throw new ConflictException(
+              'This proposal does not match the requested chapter change.',
+            );
+        }
         newVersion = await this.planningService.commitApprovedPlanVersionInTx(
           tx,
           {
@@ -1144,6 +1181,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
                 result = await this.database.inTransaction(async () => {
                   const output = await registry[call.name].run(call.args, {
                     asOf: run.contextCutoff,
+                    signal,
                     key: `hagen:${run.id}:${key}`,
                     results: current.exchanges.map((entry) =>
                       'data' in entry.result ? entry.result.data : null,

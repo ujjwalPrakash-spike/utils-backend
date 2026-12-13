@@ -191,6 +191,35 @@ export class CeService {
     });
   }
 
+  async setChapterConfidence(chapterId: string, confidence: number) {
+    return this.repo.db.transaction(async (tx) => {
+      const [previous] = await tx
+        .select()
+        .from(ceChapters)
+        .where(eq(ceChapters.id, chapterId))
+        .for('update');
+      if (!previous) throw new NotFoundException('Chapter not found.');
+      if (previous.manualConfidence === confidence)
+        return { previous, updated: previous };
+      const [updated] = await tx
+        .update(ceChapters)
+        .set({
+          manualConfidence: confidence,
+          updatedAt: this.clock?.now() ?? new Date(),
+        })
+        .where(eq(ceChapters.id, chapterId))
+        .returning();
+      await this.planningRepo.appendChangeEvent(tx, {
+        entityType: 'ce_chapter',
+        entityId: chapterId,
+        action: 'ce_confidence_updated',
+        beforePayload: { manualConfidence: previous.manualConfidence },
+        afterPayload: { manualConfidence: updated.manualConfidence },
+      });
+      return { previous, updated };
+    });
+  }
+
   async listChapters(subject?: string) {
     const chapters = await this.repo.findAllChapters(subject);
     const chapterIds = chapters.map((c) => c.id);

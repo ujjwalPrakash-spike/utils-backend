@@ -6,6 +6,7 @@ import { SocialModule } from '../social/social.module';
 import { WeeklyReviewModule } from '../weekly-review/weekly-review.module';
 import { GEMINI_ADAPTER, SdkGeminiAdapter } from './gemini.adapter';
 import { HagenTools } from './hagen-tools';
+import { HagenReadDatabase } from './hagen-read-database';
 import { HagenMemoryService } from './hagen-memory.service';
 import { HagenController } from './hagen.controller';
 import { HagenService } from './hagen.service';
@@ -22,6 +23,7 @@ import { HagenService } from './hagen.service';
   providers: [
     HagenMemoryService,
     HagenTools,
+    HagenReadDatabase,
     HagenService,
     {
       provide: GEMINI_ADAPTER,

@@ -15,6 +15,7 @@ import {
   type GeminiJsonRequest,
 } from '../src/hagen/gemini.adapter';
 import { HagenService } from '../src/hagen/hagen.service';
+import { PlacementService } from '../src/placement/placement.service';
 import { addDays } from '../src/planning/date-utils';
 import { PlanningService } from '../src/planning/planning.service';
 import { assertTestDatabase, resolveTestDatabaseName } from './test-db.helper';
@@ -403,6 +404,181 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
     expect(due.get('ENG-1')! < due.get('SOM-1')!).toBe(true);
     expect(due.get('DBMS')).toBe('2026-12-12');
   });
+
+  const chapterDeadlineCases = [
+    [
+      'Set Engineering Mechanics to 12 December',
+      { date: '2026-12-12' },
+      '2026-12-12',
+      '2026-12-11',
+    ],
+    [
+      'Finish Engineering Mechanics by 9 December',
+      { finishBy: '2026-12-09' },
+      '2026-12-07',
+      '2026-12-07',
+    ],
+    [
+      'Move Engineering Mechanics two days earlier',
+      { shiftDays: -2 },
+      '2026-12-08',
+      '2026-12-08',
+    ],
+  ] as const;
+  (live ? it.skip.each(chapterDeadlineCases) : it.each(chapterDeadlineCases))(
+    '%s',
+    async (message, objective, approvedDeadline, forecast) => {
+      const before = await planning.getCurrentPlan();
+      const result = await turns(message, [
+        find(),
+        detail(),
+        use('reschedule_chapter', {
+          chapterId: chapter.id,
+          objective,
+          propose: true,
+        }),
+        finish('approval_required'),
+      ]);
+      expect(result.run.activity?.map((activity) => activity.tool)).toEqual([
+        'find_chapters',
+        'get_chapter',
+        'reschedule_chapter',
+      ]);
+      expect(
+        result.proposals[0]?.options[0]?.chapterSchedule?.forecastFinish,
+      ).toBe(forecast);
+      expect(await planning.getCurrentPlan()).toEqual(before);
+      await hagen.approveProposal(result.proposals[0].id, {
+        optionId: 'opt_apply_agent_plan',
+        approvalReason: 'Approve one chapter only',
+        idempotencyKey: randomUUID(),
+      });
+      const plan = await planning.getCurrentPlan();
+      expect(plan.milestones.find((row) => row.code === 'ENG-1')?.dueDate).toBe(
+        approvedDeadline,
+      );
+      expect(plan.milestones.filter((row) => row.code !== 'ENG-1')).toEqual(
+        before.milestones.filter((row) => row.code !== 'ENG-1'),
+      );
+      expect(await count()).toBe(1);
+      await noPassMutation();
+    },
+  );
+
+  (live ? it.skip : it)(
+    'updates confidence without a study session',
+    async () => {
+      const result = await turns('Set Engineering Mechanics confidence to 4', [
+        find(),
+        use('set_chapter_confidence', { chapterId: chapter.id, confidence: 4 }),
+        finish(),
+      ]);
+      receipt(result, 'set_chapter_confidence');
+      expect(await ce.getChapterDetail(chapter.id)).toMatchObject({
+        manualConfidence: 4,
+        sessions: [],
+        firstPassCompletedOn: null,
+      });
+      expect(await count()).toBe(1);
+    },
+  );
+
+  (live ? it.skip : it)(
+    'uses sheet order and counts distinct assigned DSA questions',
+    async () => {
+      const placement = module.get(PlacementService);
+      const { sheet } = await placement.createSheet({
+        code: 'NEETCODE',
+        title: 'NeetCode',
+        sourceLabel: 'NeetCode 150',
+        isFixture: true,
+        startDate: TODAY,
+        targetDate: '2026-12-29',
+        timedSetTargetPct: 80,
+        problems: [
+          {
+            problemCode: 'CLIMB',
+            title: 'Climbing Stairs',
+            section: '1-D Dynamic Programming',
+            position: 1,
+            sourceUrl: 'https://leetcode.com/problems/climbing-stairs/',
+            flaggedForRevisit: false,
+          },
+          {
+            problemCode: 'CONTAINS',
+            title: 'Contains Duplicate',
+            section: 'Arrays & Hashing',
+            position: 1,
+            milestoneCode: 'DBMS',
+            sourceUrl: 'https://leetcode.com/problems/contains-duplicate/',
+            flaggedForRevisit: false,
+          },
+          {
+            problemCode: 'ANAGRAM',
+            title: 'Valid Anagram',
+            section: 'Arrays & Hashing',
+            position: 2,
+            milestoneCode: 'DBMS',
+            sourceUrl: 'https://leetcode.com/problems/valid-anagram/',
+            flaggedForRevisit: false,
+          },
+        ],
+      });
+      expect(
+        (await placement.getSummary(sheet.id, TODAY)).nextProblem?.title,
+      ).toBe('Contains Duplicate');
+      expect(
+        (await placement.getSheet(sheet.id)).problems.map((row) => row.title),
+      ).toEqual(['Contains Duplicate', 'Valid Anagram', 'Climbing Stairs']);
+      const calendar = await planning.getCalendar({
+        from: '2026-12-12',
+        to: '2026-12-12',
+        privacy: false,
+      });
+      expect(calendar.days[0].placement.milestoneIds).toHaveLength(1);
+      expect(
+        calendar.days[0].placement.problems.map((row) => row.title).sort(),
+      ).toEqual(['Contains Duplicate', 'Valid Anagram']);
+      await turns('I solved Contains Duplicate independently', [
+        use('log_placement_session', {
+          sheetId: sheet.id,
+          attempts: [
+            { problemCode: 'CONTAINS', outcome: 'solved_independently' },
+          ],
+        }),
+        finish(),
+      ]);
+      expect(
+        (await placement.getSummary(sheet.id, TODAY)).nextProblem?.title,
+      ).toBe('Valid Anagram');
+    },
+  );
+
+  (live ? it.skip : it)(
+    'shows an impossible chapter deadline without a proposal',
+    async () => {
+      const result = await turns('Set Engineering Mechanics to 6 December', [
+        find(),
+        detail(),
+        use('reschedule_chapter', {
+          chapterId: chapter.id,
+          objective: { date: '2026-12-06' },
+          propose: true,
+        }),
+        finish('blocked'),
+      ]);
+      expect(result.proposals).toHaveLength(0);
+      expect(result.run.forecasts).toEqual([
+        expect.objectContaining({
+          oldFinish: '2026-12-10',
+          target: '2026-12-06',
+          feasible: false,
+          conflicts: ['The requested deadline has already passed.'],
+        }),
+      ]);
+      expect((await planning.getCurrentPlan()).version.versionNumber).toBe(1);
+    },
+  );
 
   it.each(ambiguousPrompts)('%s', async (request) => {
     const result = await turns(request, [

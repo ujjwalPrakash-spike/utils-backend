@@ -21,6 +21,7 @@ import {
   logCeSessionSchema,
   recordAssessmentSchema,
   updateAssignmentSchema,
+  updateCeConfidenceSchema,
 } from './ce.schemas';
 import { CeService } from './ce.service';
 
@@ -54,6 +55,19 @@ export class CeController {
   @Get('chapters/:id')
   getChapterDetail(@Param('id', new ParseUUIDPipe()) chapterId: string) {
     return this.ceService.getChapterDetail(chapterId);
+  }
+
+  @Patch('chapters/:id/confidence')
+  async updateConfidence(
+    @Param('id', new ParseUUIDPipe()) chapterId: string,
+    @Body() body: unknown,
+  ) {
+    const { confidence } = parseOrThrow(updateCeConfidenceSchema, body);
+    const { updated } = await this.ceService.setChapterConfidence(
+      chapterId,
+      confidence,
+    );
+    return { manualConfidence: updated.manualConfidence };
   }
 
   @Post('chapters/:id/assignments')

@@ -286,7 +286,8 @@ export function computeSchedule(input: SchedulerInput): SchedulerOutput {
       const predFinish =
         predInput.status === 'completed' && predInput.completedOn
           ? predInput.completedOn
-          : predScheduled.dueDate;
+          : (Object.keys(predScheduled.allocatedDays).sort().at(-1) ??
+            predScheduled.dueDate);
       const handoffDate = addDays(predFinish, handoffDays ?? 1);
       earliestFromDeps = earliestFromDeps
         ? maxDate(earliestFromDeps, handoffDate)
@@ -345,7 +346,10 @@ export function computeSchedule(input: SchedulerInput): SchedulerOutput {
         milestoneId: m.id,
         code: m.code,
         startDate: dates[0],
-        dueDate: dates[dates.length - 1],
+        dueDate:
+          input.mode === 'forecast'
+            ? maxDate(m.dueDate, dates[dates.length - 1])
+            : dates[dates.length - 1],
         remainingEstimateDays: m.remainingEstimateDays,
         allocatedDays: preserved,
         moved: false,

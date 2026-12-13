@@ -6,12 +6,14 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import * as crypto from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray, lte } from 'drizzle-orm';
 import type { DrizzleDatabase } from '../database/database.service';
 import {
   ceRevisions,
   changeEvents,
   dayCapacity,
+  dsaAttempts,
+  dsaProblems,
   type DayCapacityRecord,
   goals,
   milestoneDependencies,
@@ -27,6 +29,7 @@ import {
   diffDays,
   fromHalfUnits,
   toHalfUnits,
+  todayInKolkata,
 } from './date-utils';
 import {
   type ApproveProposalInput,
@@ -1105,6 +1108,48 @@ export class PlanningService {
     }
 
     const milestoneById = new Map(milestoneRows.map((m) => [m.id, m]));
+    const placementProblems = milestoneRows.length
+      ? await this.repo.db
+          .select({
+            id: dsaProblems.id,
+            title: dsaProblems.title,
+            milestoneId: dsaProblems.milestoneId,
+          })
+          .from(dsaProblems)
+          .where(
+            inArray(
+              dsaProblems.milestoneId,
+              milestoneRows.map((m) => m.id),
+            ),
+          )
+      : [];
+    const problemsByMilestone = new Map<string, typeof placementProblems>();
+    for (const problem of placementProblems) {
+      if (!problem.milestoneId) continue;
+      const problems = problemsByMilestone.get(problem.milestoneId) ?? [];
+      problems.push(problem);
+      problemsByMilestone.set(problem.milestoneId, problems);
+    }
+    const today = todayInKolkata();
+    const solves = placementProblems.length
+      ? await this.repo.db
+          .selectDistinct({ id: dsaAttempts.problemId })
+          .from(dsaAttempts)
+          .where(
+            and(
+              inArray(
+                dsaAttempts.problemId,
+                placementProblems.map((problem) => problem.id),
+              ),
+              inArray(dsaAttempts.outcome, [
+                'solved_with_help',
+                'solved_independently',
+              ]),
+              lte(dsaAttempts.actualDate, today),
+            ),
+          )
+      : [];
+    const solved = new Set(solves.map((entry) => entry.id));
 
     const days = capacities.map((cap) => {
       const items: Array<{
@@ -1134,6 +1179,12 @@ export class PlanningService {
       }
 
       const totalHalf = toHalfUnits(Number(cap.capacityUnits));
+      const placement = items.flatMap(
+        (item) => problemsByMilestone.get(item.milestoneId) ?? [],
+      );
+      const uniqueProblems = [
+        ...new Map(placement.map((problem) => [problem.id, problem])).values(),
+      ];
       return {
         date: cap.date,
         purpose: cap.purpose,
@@ -1145,6 +1196,20 @@ export class PlanningService {
             ? 0
             : Math.max(0, fromHalfUnits(totalHalf - usedHalf)),
         items,
+        placement: {
+          milestoneIds: items
+            .filter((item) => problemsByMilestone.has(item.milestoneId))
+            .map((item) => item.milestoneId),
+          problems: uniqueProblems.map((problem) => ({
+            id: problem.id,
+            title: problem.title,
+            status: solved.has(problem.id)
+              ? 'completed'
+              : cap.date < today
+                ? 'overdue'
+                : 'pending',
+          })),
+        },
         socialItems: socialByDate.get(cap.date) ?? [],
       };
     });

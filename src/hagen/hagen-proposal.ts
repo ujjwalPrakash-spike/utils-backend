@@ -9,8 +9,17 @@ export interface HagenOptionSummary {
   bufferDaysConsumed: number;
   remainingBufferDays: number;
   protectedConflicts: string[];
+  chapterSchedule?: {
+    name: string;
+    previousDeadline: LocalDate;
+    requestedDeadline: LocalDate;
+    approvedDeadline: LocalDate | null;
+    forecastFinish: LocalDate;
+  };
+  chapterScope?: { deadlineMilestoneId: string | null; milestoneIds: string[] };
   movedMilestones: Array<{
     code: string;
+    title?: string;
     fromStart: LocalDate;
     fromDue: LocalDate;
     toStart: LocalDate;

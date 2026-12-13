@@ -76,4 +76,18 @@ export class AppConfigService {
   get hagenLeaseMs(): number {
     return this.configService.get('HAGEN_LEASE_MS', { infer: true });
   }
+
+  get hagenPythonEnabled(): boolean {
+    return (
+      this.configService.get('HAGEN_PYTHON_ENABLED', { infer: true }) === 'true'
+    );
+  }
+
+  get hagenQueryCredentials() {
+    const user = this.configService.get('HAGEN_QUERY_USER', { infer: true });
+    const password = this.configService.get('HAGEN_QUERY_PASSWORD', {
+      infer: true,
+    });
+    return user && password ? { user, password } : null;
+  }
 }

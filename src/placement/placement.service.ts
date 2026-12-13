@@ -13,7 +13,9 @@ import {
   dsaSessions,
   dsaSheets,
   type DsaAttemptRecord,
+  type DsaProblemRecord,
   goals,
+  milestoneSchedule,
   milestones,
 } from '../database/schema';
 import {
@@ -32,6 +34,67 @@ import type {
 } from './placement.schemas';
 
 const PACE_WINDOW_DAYS = 28; // 4-week rolling pace window including quiet weeks
+const NEETCODE_SECTIONS = [
+  'arrays hashing',
+  'two pointers',
+  'sliding window',
+  'stack',
+  'binary search',
+  'linked list',
+  'trees',
+  'tries',
+  'heap priority queue',
+  'backtracking',
+  'graphs',
+  'advanced graphs',
+  '1 d dynamic programming',
+  '2 d dynamic programming',
+  'greedy',
+  'intervals',
+  'math geometry',
+  'bit manipulation',
+];
+
+function sheetOrder(
+  problems: DsaProblemRecord[],
+  baseDates: ReadonlyMap<string, string>,
+  source: string,
+) {
+  if (
+    new Set(problems.map((problem) => problem.position)).size ===
+    problems.length
+  )
+    return (a: DsaProblemRecord, b: DsaProblemRecord) =>
+      a.position - b.position;
+  const sectionStart = new Map<string, string>();
+  for (const problem of problems) {
+    const date = problem.milestoneId && baseDates.get(problem.milestoneId);
+    if (
+      date &&
+      (!sectionStart.has(problem.section) ||
+        date < sectionStart.get(problem.section)!)
+    )
+      sectionStart.set(problem.section, date);
+  }
+  const rank = (section: string) =>
+    /neet\s*code/i.test(source)
+      ? NEETCODE_SECTIONS.indexOf(
+          section
+            .toLowerCase()
+            .replace(/[^a-z\d]+/g, ' ')
+            .trim(),
+        )
+      : -1;
+  return (a: DsaProblemRecord, b: DsaProblemRecord) => {
+    if (a.section === b.section) return a.position - b.position;
+    const left = sectionStart.get(a.section);
+    const right = sectionStart.get(b.section);
+    if (left && right && left !== right) return left.localeCompare(right);
+    const leftRank = rank(a.section);
+    const rightRank = rank(b.section);
+    return leftRank >= 0 && rightRank >= 0 ? leftRank - rightRank : 0;
+  };
+}
 
 @Injectable()
 export class PlacementService {
@@ -121,11 +184,11 @@ export class PlacementService {
       throw new NotFoundException(`DSA sheet "${sheetId}" not found.`);
     }
 
-    const problems = await this.database.db
-      .select()
-      .from(dsaProblems)
-      .where(eq(dsaProblems.sheetId, sheet.id))
-      .orderBy(asc(dsaProblems.section), asc(dsaProblems.position));
+    const { problems, order } = await this.sheetProblems(
+      this.database.db,
+      sheet,
+    );
+    problems.sort(order);
 
     const problemIds = problems.map((p) => p.id);
     const attempts =
@@ -413,6 +476,44 @@ export class PlacementService {
     });
   }
 
+  private async sheetProblems(
+    tx: typeof this.database.db,
+    sheet: typeof dsaSheets.$inferSelect,
+  ) {
+    const problems = await tx
+      .select()
+      .from(dsaProblems)
+      .where(eq(dsaProblems.sheetId, sheet.id));
+    const linkedIds = [
+      ...new Set(problems.flatMap((problem) => problem.milestoneId ?? [])),
+    ];
+    const base = linkedIds.length
+      ? await this.planningRepo.findBasePlanVersion(tx)
+      : null;
+    const baseSchedules = base
+      ? await tx
+          .select({
+            id: milestoneSchedule.milestoneId,
+            date: milestoneSchedule.startDate,
+          })
+          .from(milestoneSchedule)
+          .where(
+            and(
+              eq(milestoneSchedule.planVersionId, base.id),
+              inArray(milestoneSchedule.milestoneId, linkedIds),
+            ),
+          )
+      : [];
+    return {
+      problems,
+      order: sheetOrder(
+        problems,
+        new Map(baseSchedules.map((row) => [row.id, row.date])),
+        `${sheet.code} ${sheet.title} ${sheet.sourceLabel}`,
+      ),
+    };
+  }
+
   async getSummary(sheetId: string, asOfDate?: string) {
     return this.computeSummaryInTx(
       this.database.db,
@@ -435,11 +536,7 @@ export class PlacementService {
       throw new NotFoundException(`DSA sheet "${sheetId}" not found.`);
     }
 
-    const problems = await tx
-      .select()
-      .from(dsaProblems)
-      .where(eq(dsaProblems.sheetId, sheet.id))
-      .orderBy(asc(dsaProblems.section), asc(dsaProblems.position));
+    const { problems, order } = await this.sheetProblems(tx, sheet);
 
     const problemIds = problems.map((p) => p.id);
     const allAttempts =
@@ -501,8 +598,16 @@ export class PlacementService {
 
     const totalProblems = problems.length;
     const remainingProblems = totalProblems - uniqueSolvedCount;
+    const unsolved = problems.filter(
+      (problem) => !firstSolveDateByProblem.has(problem.id),
+    );
+    // An unconfigured tie between sections has no authoritative next problem.
     const nextProblem =
-      problems.find((p) => !firstSolveDateByProblem.has(p.id)) ?? null;
+      unsolved.find((problem) =>
+        unsolved.every(
+          (other) => other === problem || order(problem, other) < 0,
+        ),
+      ) ?? null;
 
     // Forecast: pace window includes quiet weeks
     const windowStart = maxDate(

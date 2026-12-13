@@ -12,7 +12,12 @@ export type PlanChange =
   | {
       type: 'chapter_deadline';
       milestoneIds: string[];
-      objective: { date: string } | { shiftDays: number } | { earliest: true };
+      chapterMilestoneId?: string | null;
+      objective:
+        | { date: string }
+        | { finishBy: string }
+        | { shiftDays: number }
+        | { earliest: true };
     };
 
 /** Replan the affected work, preserving other calendars, recorded work and hard dependencies. */
@@ -51,27 +56,39 @@ export function simulatePlanChange(
         ? active.filter((m) =>
             [...free].some((date) => (m.allocatedDays[date] ?? 0) > 0),
           )
-        : active.filter((m) =>
-            (change.type === 'chapter_deadline'
-              ? change.milestoneIds
-              : [...change.first, ...change.before]
-            ).includes(m.id),
+        : active.filter(
+            (m) =>
+              (change.type === 'chapter_deadline'
+                ? change.milestoneIds
+                : [...change.first, ...change.before]
+              ).includes(m.id) &&
+              (change.type !== 'chapter_deadline' || m.kind === 'study'),
           );
   const deadlineChange = change.type === 'chapter_deadline';
+  const anchor = deadlineChange
+    ? ((change.chapterMilestoneId
+        ? byId.get(change.chapterMilestoneId)
+        : undefined) ??
+      [...focus].sort((a, b) => b.dueDate.localeCompare(a.dueDate))[0])
+    : undefined;
   const oldFinish =
+    anchor?.dueDate ??
     (deadlineChange ? focus : syllabus)
       .map((m) => m.dueDate)
       .sort()
-      .at(-1) ?? null;
+      .at(-1) ??
+    null;
   const target =
     oldFinish && change.type === 'accelerate_ce'
       ? addDays(oldFinish, -change.days)
       : oldFinish && deadlineChange
         ? 'date' in change.objective
           ? change.objective.date
-          : 'shiftDays' in change.objective
-            ? addDays(oldFinish, change.objective.shiftDays)
-            : null
+          : 'finishBy' in change.objective
+            ? change.objective.finishBy
+            : 'shiftDays' in change.objective
+              ? addDays(oldFinish, change.objective.shiftDays)
+              : null
         : null;
   const affected = new Set(
     focus
@@ -86,8 +103,38 @@ export function simulatePlanChange(
     daysGained: 0,
     conflicts: [] as string[],
   });
-  if (!focus.length) return unchanged();
-  if (deadlineChange && (focus.some((m) => m.policy === 'fixed') || (target && target < today)))
+  if (!focus.length)
+    return deadlineChange
+      ? {
+          ...unchanged(),
+          conflicts: ['This chapter has no remaining scheduled study work.'],
+        }
+      : unchanged();
+  if (deadlineChange && anchor && !focus.some((m) => m.id === anchor.id))
+    return {
+      ...unchanged(),
+      conflicts: [
+        'The chapter’s approved milestone has no remaining movable work.',
+      ],
+    };
+  if (
+    deadlineChange &&
+    oldFinish === target &&
+    !('finishBy' in change.objective)
+  )
+    return unchanged();
+  if (deadlineChange && 'finishBy' in change.objective) {
+    const currentForecast = focus
+      .map((row) => Object.keys(row.allocatedDays).sort().at(-1) ?? row.dueDate)
+      .sort()
+      .at(-1)!;
+    if (currentForecast <= change.objective.finishBy)
+      return { ...unchanged(), finish: currentForecast };
+  }
+  if (
+    deadlineChange &&
+    (focus.some((m) => m.policy === 'fixed') || (target && target < today))
+  )
     return {
       ...unchanged(),
       conflicts: [
@@ -146,7 +193,9 @@ export function simulatePlanChange(
   const externalPred = (id: string) => {
     const m = byId.get(id)!;
     if (m.status === 'dropped') return null;
-    return m.completedOn ?? m.dueDate;
+    return (
+      m.completedOn ?? Object.keys(m.allocatedDays).sort().at(-1) ?? m.dueDate
+    );
   };
   const reorderOrigin =
     change.type === 'reorder' ? focus.map((m) => m.startDate).sort()[0] : today;
@@ -200,7 +249,9 @@ export function simulatePlanChange(
       const dueDate =
         m.policy === 'fixed'
           ? m.dueDate
-          : [startDate, m.dueDate].sort().at(-1)!;
+          : [startDate, deadlineChange && target ? target : m.dueDate]
+              .sort()
+              .at(-1)!;
       return {
         ...m,
         startDate,
