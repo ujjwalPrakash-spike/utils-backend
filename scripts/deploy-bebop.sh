@@ -14,7 +14,8 @@ daily_db=dockstation_daily
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
 mode="${1:---check}"
-[[ "$mode" == --check || "$mode" == --deploy ]] || die "Usage: $0 [--check|--deploy]"
+[[ "$mode" == --check || "$mode" == --deploy || "$mode" == --deploy-with-ce-migration ]] ||
+  die "Usage: $0 [--check|--deploy|--deploy-with-ce-migration]"
 [[ -r "$env_file" ]] || die "Dockstation's environment file is unavailable."
 [[ -d "$runtime/releases" && -d "$runtime/backups" ]] || die "Dockstation's installed runtime is unavailable."
 [[ -w "$runtime" && -w "$runtime/releases" && -w "$runtime/backups" ]] ||
@@ -27,8 +28,27 @@ previous_backend="$(readlink -e -- "$runtime/current-backend")"
 previous_frontend="$(readlink -e -- "$runtime/current-frontend")"
 [[ "$previous_backend" == "$runtime/releases/"*/backend && "$previous_frontend" == "$runtime/releases/"*/frontend ]] ||
   die "The current release pointers do not point to installed releases."
-diff -qr -- "$previous_backend/drizzle" "$backend_repo/drizzle" ||
-  die "This updater only installs releases with the same database migration files."
+needs_migration=false
+if ! diff -qr -- "$previous_backend/drizzle" "$backend_repo/drizzle"; then
+  [[ "$mode" == --deploy-with-ce-migration ]] ||
+    die "For the tested CE migration, run this script with --deploy-with-ce-migration."
+  diff -qr --exclude=_journal.json --exclude=0009_ce_session_revisions.sql --exclude=0009_snapshot.json \
+    -- "$previous_backend/drizzle" "$backend_repo/drizzle" ||
+    die "Existing migration files must match the installed release."
+  test -s "$backend_repo/drizzle/0009_ce_session_revisions.sql"
+  test -s "$backend_repo/drizzle/meta/0009_snapshot.json"
+  node - "$previous_backend/drizzle/meta/_journal.json" "$backend_repo/drizzle/meta/_journal.json" <<'JS'
+const fs = require('node:fs');
+const [installedPath, candidatePath] = process.argv.slice(2);
+const installed = JSON.parse(fs.readFileSync(installedPath, 'utf8'));
+const candidate = JSON.parse(fs.readFileSync(candidatePath, 'utf8'));
+const appended = candidate.entries.pop();
+if (appended?.tag !== '0009_ce_session_revisions' || JSON.stringify(candidate) !== JSON.stringify(installed)) {
+  throw new Error('The candidate must append only the tested CE migration.');
+}
+JS
+  needs_migration=true
+fi
 
 # The shell must be able to reach the existing local services before any release
 # is built or the backup is attempted.
@@ -45,8 +65,8 @@ systemctl --user is-active --quiet "$frontend_unit"
 
 backend_rev="$(git -C "$backend_repo" rev-parse --short HEAD)"
 frontend_rev="$(git -C "$frontend_repo" rev-parse --short HEAD)"
-printf 'Ready to install backend %s and frontend %s using the existing database schema.\n' "$backend_rev" "$frontend_rev"
-[[ "$mode" == --deploy ]] || exit 0
+printf 'Ready to install backend %s and frontend %s.\n' "$backend_rev" "$frontend_rev"
+[[ "$mode" != --check ]] || exit 0
 
 exec 9>"$runtime/deploy.lock"
 flock -n 9 || die "A Dockstation deployment is already in progress."
@@ -56,6 +76,8 @@ release="$(mktemp -d "$runtime/releases/${backend_rev}_${frontend_rev}_${stamp}_
 backup="$runtime/backups/dockstation_daily_${stamp}_${release##*_}.dump"
 backup_partial="$backup.partial"
 switched=false
+services_stopped=false
+migrated=false
 
 point_release() {
   local pointer="$1" target="$2"
@@ -76,6 +98,12 @@ on_exit() {
         systemctl --user restart "$backend_unit" "$frontend_unit"); then
         printf 'Automatic application rollback failed. Check the Dockstation user units.\n' >&2
       fi
+    elif [[ "$services_stopped" == true ]]; then
+      systemctl --user start "$backend_unit" "$frontend_unit" ||
+        printf 'Could not restart the previous application release. Check the Dockstation user units.\n' >&2
+    fi
+    if [[ "$migrated" == true ]]; then
+      printf 'The CE migration committed. The pre-migration backup is %s.\n' "$backup" >&2
     fi
   fi
   exit "$status"
@@ -101,7 +129,7 @@ for app in backend frontend; do
 done
 test -s "$release/backend/dist/src/main.js"
 test -s "$release/frontend/.next/BUILD_ID"
-diff -qr -- "$previous_backend/drizzle" "$release/backend/drizzle"
+diff -qr -- "$backend_repo/drizzle" "$release/backend/drizzle"
 git -C "$backend_repo" diff --quiet HEAD -- || die "Backend source changed during the build."
 git -C "$frontend_repo" diff --quiet HEAD -- || die "Frontend source changed during the build."
 [[ "$(git -C "$backend_repo" rev-parse --short HEAD)" == "$backend_rev" &&
@@ -109,6 +137,12 @@ git -C "$frontend_repo" diff --quiet HEAD -- || die "Frontend source changed dur
    "$(readlink -e -- "$runtime/current-backend")" == "$previous_backend" &&
    "$(readlink -e -- "$runtime/current-frontend")" == "$previous_frontend" ]] ||
   die "A source commit or installed release changed during the build."
+
+if [[ "$needs_migration" == true ]]; then
+  test -s "$release/backend/dist/src/database/migrate.js"
+  services_stopped=true
+  systemctl --user stop "$frontend_unit" "$backend_unit"
+fi
 
 printf 'Taking and verifying a backup of %s…\n' "$daily_db"
 docker exec "$container" pg_dump --format=custom --username="$POSTGRES_USER" \
@@ -119,6 +153,12 @@ test -s "$backup_partial"
 docker exec -i "$container" pg_restore --file=/dev/null < "$backup_partial"
 mv -- "$backup_partial" "$backup"
 printf 'Verified backup: %s\n' "$backup"
+
+if [[ "$needs_migration" == true ]]; then
+  printf 'Applying the CE database migration…\n'
+  (cd -- "$release/backend" && node dist/src/database/migrate.js "$daily_db")
+  migrated=true
+fi
 
 switched=true
 point_release "$runtime/current-backend" "$release/backend"
