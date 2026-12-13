@@ -568,6 +568,140 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
     },
   );
 
+  (live
+    ? it.skip.each(['completed', 'dropped'])
+    : it.each(['completed', 'dropped']))(
+    'moves all linked chapter work to 19 December with a %s historical marker',
+    async (status) => {
+      const before = await planning.getCurrentPlan();
+      const [lectureTask] = await db.db
+        .select()
+        .from(tables.milestones)
+        .where(eq(tables.milestones.code, 'ENG-1'));
+      const [marker, practiceTask, revisionTask] = await db.db
+        .insert(tables.milestones)
+        .values([
+          {
+            goalId: lectureTask.goalId,
+            code: 'ENG-OLD',
+            title: 'Historical chapter deadline',
+            kind: 'study',
+            status,
+            completedOn: status === 'completed' ? TODAY : null,
+          },
+          {
+            goalId: lectureTask.goalId,
+            code: 'ENG-PRACTICE',
+            title: 'Engineering Mechanics practice',
+            kind: 'practice',
+          },
+          {
+            goalId: lectureTask.goalId,
+            code: 'ENG-REVISION',
+            title: 'Engineering Mechanics revision',
+            kind: 'revision',
+          },
+        ])
+        .returning();
+      await db.db.insert(tables.milestoneSchedule).values([
+        {
+          milestoneId: marker.id,
+          planVersionId: before.version.id,
+          startDate: '2026-12-28',
+          dueDate: '2026-12-28',
+          originalEstimateDays: '0.5',
+          remainingEstimateDays: '0',
+        },
+        {
+          milestoneId: practiceTask.id,
+          planVersionId: before.version.id,
+          startDate: '2026-12-22',
+          dueDate: '2026-12-22',
+          originalEstimateDays: '1',
+          remainingEstimateDays: '1',
+          allocatedDays: { '2026-12-22': 1 },
+        },
+        {
+          milestoneId: revisionTask.id,
+          planVersionId: before.version.id,
+          startDate: '2026-12-23',
+          dueDate: '2026-12-23',
+          originalEstimateDays: '1',
+          remainingEstimateDays: '1',
+          allocatedDays: { '2026-12-23': 1 },
+        },
+      ]);
+      await db.db
+        .update(tables.ceChapters)
+        .set({ milestoneId: marker.id })
+        .where(eq(tables.ceChapters.id, chapter.id));
+      await db.db
+        .update(tables.ceAssignments)
+        .set({ milestoneId: lectureTask.id })
+        .where(eq(tables.ceAssignments.id, lecture.id));
+      await db.db
+        .update(tables.ceAssignments)
+        .set({ milestoneId: practiceTask.id, passNumber: 2 })
+        .where(eq(tables.ceAssignments.id, workbook.id));
+      await db.db.insert(tables.ceRevisions).values({
+        chapterId: chapter.id,
+        milestoneId: revisionTask.id,
+        suggestedDate: '2026-12-23',
+        approvedDate: '2026-12-23',
+        status: 'approved',
+        policyBasis: 'Fixture',
+      });
+      const result = await turns(
+        'shift my deadline for engineering mechanics to 19th dec 2026',
+        [
+          find(),
+          detail(),
+          use('reschedule_chapter', {
+            chapterId: chapter.id,
+            objective: { date: '2026-12-19' },
+            propose: true,
+          }),
+          finish('approval_required'),
+        ],
+      );
+      expect(
+        result.proposals[0]?.options[0]?.movedMilestones
+          .map((move) => move.code)
+          .sort(),
+      ).toEqual(['ENG-1', 'ENG-PRACTICE', 'ENG-REVISION']);
+      expect((await ce.getChapterDetail(chapter.id)).approvedDeadline).toBe(
+        '2026-12-23',
+      );
+      await hagen.approveProposal(result.proposals[0].id, {
+        optionId: 'opt_apply_agent_plan',
+        approvalReason: 'Transfer all remaining chapter work',
+        idempotencyKey: randomUUID(),
+      });
+      const after = await planning.getCurrentPlan();
+      const moved = after.milestones.filter((row) =>
+        [lectureTask.id, practiceTask.id, revisionTask.id].includes(row.id),
+      );
+      expect(moved).toHaveLength(3);
+      expect(
+        moved.every((row) => row.dueDate && row.dueDate <= '2026-12-19'),
+      ).toBe(true);
+      expect(
+        after.milestones.find((row) => row.code === marker.code),
+      ).toMatchObject({ status, dueDate: '2026-12-28' });
+      expect(
+        after.milestones.filter((row) => ['SOM-1', 'DBMS'].includes(row.code)),
+      ).toEqual(
+        before.milestones.filter((row) => ['SOM-1', 'DBMS'].includes(row.code)),
+      );
+      const detailAfter = await ce.getChapterDetail(chapter.id);
+      expect(detailAfter.approvedDeadline).toBe('2026-12-19');
+      expect(detailAfter.revisions[0]?.approvedDate).toBe(
+        moved.find((row) => row.id === revisionTask.id)?.dueDate,
+      );
+      expect(await count()).toBe(1);
+    },
+  );
+
   const chapterDeadlineCases = [
     [
       'Set Engineering Mechanics to 12 December',

@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, getTableColumns, inArray } from 'drizzle-orm';
 import {
   DatabaseService,
   type DrizzleDatabase,
@@ -22,6 +22,10 @@ import {
   type CeSessionRecord,
   type MilestoneScheduleRecord,
 } from '../database/schema';
+
+export type CeMilestoneSchedule = MilestoneScheduleRecord & {
+  milestoneStatus: string;
+};
 
 @Injectable()
 export class CeRepository {
@@ -112,8 +116,8 @@ export class CeRepository {
   async findCurrentSchedulesByMilestoneIds(
     milestoneIds: string[],
     tx: DrizzleDatabase = this.database.db,
-  ): Promise<Map<string, MilestoneScheduleRecord>> {
-    const map = new Map<string, MilestoneScheduleRecord>();
+  ): Promise<Map<string, CeMilestoneSchedule>> {
+    const map = new Map<string, CeMilestoneSchedule>();
     if (milestoneIds.length === 0) return map;
 
     const [currentVersion] = await tx
@@ -124,15 +128,21 @@ export class CeRepository {
     if (!currentVersion) return map;
 
     const rows = await tx
-      .select()
+      .select({
+        ...getTableColumns(milestoneSchedule),
+        milestoneStatus: milestones.status,
+      })
       .from(milestoneSchedule)
-      .where(eq(milestoneSchedule.planVersionId, currentVersion.id));
+      .innerJoin(milestones, eq(milestones.id, milestoneSchedule.milestoneId))
+      .where(
+        and(
+          eq(milestoneSchedule.planVersionId, currentVersion.id),
+          inArray(milestoneSchedule.milestoneId, milestoneIds),
+        ),
+      );
 
-    const idSet = new Set(milestoneIds);
     for (const row of rows) {
-      if (idSet.has(row.milestoneId)) {
-        map.set(row.milestoneId, row);
-      }
+      map.set(row.milestoneId, row);
     }
     return map;
   }

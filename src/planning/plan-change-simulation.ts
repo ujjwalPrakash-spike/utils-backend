@@ -23,6 +23,29 @@ export type PlanChange =
         | { earliest: true };
     };
 
+export function chapterDeadlineAnchor(
+  milestones: SchedulerInput['milestones'],
+  change: Extract<PlanChange, { type: 'chapter_deadline' }>,
+) {
+  const closesWork = (status: string) =>
+    status === 'completed' || status === 'dropped';
+  const primary = milestones.find(
+    (row) => row.id === change.chapterMilestoneId,
+  );
+  if (primary && !closesWork(primary.status)) return primary;
+  const ids = new Set(change.milestoneIds);
+  return milestones
+    .filter(
+      (row) =>
+        ids.has(row.id) &&
+        !closesWork(row.status) &&
+        row.remainingEstimateDays > 0,
+    )
+    .sort(
+      (a, b) => b.dueDate.localeCompare(a.dueDate) || a.id.localeCompare(b.id),
+    )[0];
+}
+
 /** Replan the affected work, preserving other calendars, recorded work and hard dependencies. */
 export function simulatePlanChange(
   original: SchedulerInput,
@@ -79,22 +102,17 @@ export function simulatePlanChange(
           ? selected.filter(
               (m) => !bulk.finishBy || !fitsExistingDeadline(m, bulk.finishBy),
             )
-          : active.filter(
-              (m) =>
-                (change.type === 'chapter_deadline'
-                  ? change.milestoneIds
-                  : change.type === 'reorder'
-                    ? [...change.first, ...change.before]
-                    : []
-                ).includes(m.id) &&
-                (change.type !== 'chapter_deadline' || m.kind === 'study'),
+          : active.filter((m) =>
+              (change.type === 'chapter_deadline'
+                ? change.milestoneIds
+                : change.type === 'reorder'
+                  ? [...change.first, ...change.before]
+                  : []
+              ).includes(m.id),
             );
   const deadlineChange = change.type === 'chapter_deadline';
   const anchor = deadlineChange
-    ? ((change.chapterMilestoneId
-        ? byId.get(change.chapterMilestoneId)
-        : undefined) ??
-      [...focus].sort((a, b) => b.dueDate.localeCompare(a.dueDate))[0])
+    ? chapterDeadlineAnchor(original.milestones, change)
     : undefined;
   const oldFinish =
     (bulk ? selected.map(finishOf).sort().at(-1) : anchor?.dueDate) ??
@@ -161,17 +179,6 @@ export function simulatePlanChange(
     return {
       ...unchanged(),
       conflicts: ['The chapter deadline is fixed.'],
-    };
-  if (
-    deadlineChange &&
-    anchor &&
-    ['completed', 'dropped'].includes(anchor.status)
-  )
-    return {
-      ...unchanged(),
-      conflicts: [
-        'The chapter deadline belongs to a completed or dropped milestone.',
-      ],
     };
   if (
     deadlineChange &&

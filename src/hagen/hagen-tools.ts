@@ -26,6 +26,7 @@ import * as placementSchemas from '../placement/placement.schemas';
 import { PlacementService } from '../placement/placement.service';
 import { addDays, diffDays } from '../planning/date-utils';
 import {
+  chapterDeadlineAnchor,
   simulatePlanChange,
   type PlanChange,
 } from '../planning/plan-change-simulation';
@@ -131,11 +132,9 @@ function chapterStudyIds(
     ...new Set(
       [
         chapter.milestoneId,
-        ...chapter.assignments
-          .filter(
-            (row) =>
-              row.passNumber === chapter.currentPass && row.kind !== 'revision',
-          )
+        ...chapter.assignments.map((row) => row.milestoneId),
+        ...chapter.revisions
+          .filter((row) => row.status === 'approved')
           .map((row) => row.milestoneId),
       ].filter((id): id is string => Boolean(id)),
     ),
@@ -478,18 +477,7 @@ export class HagenTools {
     const output = best.output;
     let deadlineMilestoneId: string | undefined;
     if (output && change.type === 'chapter_deadline' && approvedDeadline) {
-      const original =
-        input.milestones.find((row) => row.id === change.chapterMilestoneId) ??
-        input.milestones
-          .filter(
-            (row) =>
-              change.milestoneIds.includes(row.id) &&
-              row.kind === 'study' &&
-              row.status !== 'completed' &&
-              row.status !== 'dropped' &&
-              row.remainingEstimateDays > 0,
-          )
-          .sort((a, b) => b.dueDate.localeCompare(a.dueDate))[0];
+      const original = chapterDeadlineAnchor(input.milestones, change);
       const chapterMilestone = output.milestones.find(
         (row) => row.milestoneId === original?.id,
       );

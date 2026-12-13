@@ -1357,6 +1357,30 @@ export class PlanningService {
       await tx.insert(milestoneSchedule).values(newScheduleRows);
     }
 
+    const revisedMilestones = new Set(
+      snapshot.milestones
+        .filter((row) => row.kind === 'revision')
+        .map((row) => row.id),
+    );
+    for (const row of newScheduleRows) {
+      const previous = oldSchedByMilestoneId.get(row.milestoneId);
+      if (
+        !previous ||
+        previous.dueDate === row.dueDate ||
+        !revisedMilestones.has(row.milestoneId)
+      )
+        continue;
+      await tx
+        .update(ceRevisions)
+        .set({ approvedDate: row.dueDate, updatedAt: new Date() })
+        .where(
+          and(
+            eq(ceRevisions.milestoneId, row.milestoneId),
+            eq(ceRevisions.status, 'approved'),
+          ),
+        );
+    }
+
     for (const add of additions) {
       await tx
         .update(ceRevisions)

@@ -21,12 +21,11 @@ import {
   scheduleProposals,
   type CeAssignmentRecord,
   type CeChapterRecord,
-  type MilestoneScheduleRecord,
 } from '../database/schema';
 import { addDays, compareDates } from '../planning/date-utils';
 import { PlanningRepository } from '../planning/planning.repository';
 import { PlanningService } from '../planning/planning.service';
-import { CeRepository } from './ce.repository';
+import { CeRepository, type CeMilestoneSchedule } from './ce.repository';
 import type {
   CompleteRevisionInput,
   ConfirmChapterCompletionInput,
@@ -236,6 +235,7 @@ export class CeService {
         ...assignments
           .map((a) => a.milestoneId)
           .filter((id): id is string => Boolean(id)),
+        ...revisions.flatMap((row) => row.milestoneId ?? []),
       ]),
     ];
     const scheduleMap =
@@ -507,12 +507,32 @@ export class CeService {
       status: string;
       suggestedDate: string;
       approvedDate: string | null;
+      milestoneId: string | null;
     }>,
-    scheduleMap: Map<string, MilestoneScheduleRecord>,
+    scheduleMap: Map<string, CeMilestoneSchedule>,
   ) {
     const chapterSched = ch.milestoneId
       ? scheduleMap.get(ch.milestoneId)
       : undefined;
+    const activeSchedule = (row: CeMilestoneSchedule | undefined) =>
+      row && !['completed', 'dropped'].includes(row.milestoneStatus);
+    const outstanding = [
+      ...assignments.map((row) => row.milestoneId),
+      ...revisions
+        .filter((row) => row.status === 'approved')
+        .map((row) => row.milestoneId),
+    ].flatMap((id) => {
+      const row = id ? scheduleMap.get(id) : undefined;
+      return row && activeSchedule(row) && Number(row.remainingEstimateDays) > 0
+        ? [row]
+        : [];
+    });
+    const deadline = activeSchedule(chapterSched)
+      ? chapterSched?.dueDate
+      : (outstanding
+          .map((row) => row.dueDate)
+          .sort()
+          .at(-1) ?? chapterSched?.dueDate);
 
     const passAssignments = assignments.filter(
       (a) => a.passNumber === ch.currentPass,
@@ -571,7 +591,7 @@ export class CeService {
       isVerifiedCurriculum: ch.isVerifiedCurriculum,
       milestoneId: ch.milestoneId,
       approvedStartDate,
-      approvedDeadline: chapterSched?.dueDate ?? null,
+      approvedDeadline: deadline ?? null,
       currentPass: ch.currentPass,
       firstPassCompletedOn: ch.firstPassCompletedOn,
       manualConfidence: ch.manualConfidence,
@@ -1425,7 +1445,12 @@ export class CeService {
       ]),
     ];
     const scheduleMap = await this.repo.findCurrentSchedulesByMilestoneIds(
-      milestoneIds,
+      [
+        ...new Set([
+          ...milestoneIds,
+          ...revisions.flatMap((row) => row.milestoneId ?? []),
+        ]),
+      ],
       tx,
     );
     const summary = this.formatChapterSummary(
