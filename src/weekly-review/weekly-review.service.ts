@@ -254,9 +254,9 @@ export class WeeklyReviewService {
     );
     let nextDecision = 'On track — no urgent schedule decision.';
     if (stillOpenOverdue.length > 0) {
-      nextDecision = `Resolve ${stillOpenOverdue.length} overdue milestone(s) starting with ${stillOpenOverdue[0].code}.`;
+      nextDecision = `Resolve ${stillOpenOverdue.length} overdue milestone(s) starting with ${stillOpenOverdue[0].title || stillOpenOverdue[0].code}.`;
     } else if (pendingRevision) {
-      nextDecision = `Review and approve pending revision for ${pendingRevision.code}.`;
+      nextDecision = `Review and approve pending revision for ${pendingRevision.title || pendingRevision.code}.`;
     } else if (placementSection.verdict === 'behind_pace') {
       nextDecision = `Placement pace (${placementSection.recentPacePerWeek}/wk) is below required (${placementSection.requiredPacePerWeek}/wk).`;
     }
@@ -280,29 +280,30 @@ export class WeeklyReviewService {
 
     const factsHash = this.hashObject(metricsPayload);
 
-    // 6. Cache lookup by (asOfDate, privacy, factsHash)
-    const [existing] = await this.database.db
-      .select()
-      .from(weeklyReviews)
-      .where(
-        and(
-          eq(weeklyReviews.asOfDate, asOfDate),
-          eq(weeklyReviews.privacy, privacy),
-          eq(weeklyReviews.factsHash, factsHash),
-        ),
-      )
-      .limit(1);
-
-    if (existing) {
-      return {
-        cached: true,
-        id: existing.id,
-        calculatedAt: existing.calculatedAt,
-        proseStatus: existing.proseStatus,
-        proseBriefing: existing.proseBriefing,
-        ...metricsPayload,
-      };
-    }
+    const cacheKey = and(
+      eq(weeklyReviews.asOfDate, asOfDate),
+      eq(weeklyReviews.privacy, privacy),
+      eq(weeklyReviews.factsHash, factsHash),
+    );
+    const getCached = async () => {
+      const [row] = await this.database.db
+        .select()
+        .from(weeklyReviews)
+        .where(cacheKey)
+        .limit(1);
+      return (
+        row && {
+          cached: true,
+          id: row.id,
+          calculatedAt: row.calculatedAt,
+          proseStatus: row.proseStatus,
+          proseBriefing: row.proseBriefing,
+          ...metricsPayload,
+        }
+      );
+    };
+    const existing = await getCached();
+    if (existing) return existing;
 
     // Check if there was a previous briefing to reference if prose is stale/refreshing
     const [lastBriefing] = await this.database.db
@@ -323,7 +324,20 @@ export class WeeklyReviewService {
         proseStatus: 'deterministic_only',
         calculatedAt: this.clock.now(),
       })
+      .onConflictDoNothing({
+        target: [
+          weeklyReviews.asOfDate,
+          weeklyReviews.privacy,
+          weeklyReviews.factsHash,
+        ],
+      })
       .returning();
+
+    if (!inserted) {
+      const concurrent = await getCached();
+      if (concurrent) return concurrent;
+      throw new Error('Weekly review was removed during cache creation.');
+    }
 
     return {
       cached: false,

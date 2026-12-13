@@ -171,7 +171,7 @@ describe('Hagen and Weekly Review (e2e)', () => {
       .post('/auth/login')
       .send({ password: OWNER_PASSWORD })
       .expect(200);
-    authCookie = (loginRes.headers['set-cookie'] as string[])[0].split(';')[0];
+    authCookie = [loginRes.headers['set-cookie']].flat()[0].split(';')[0];
 
     // Seed Base Plan: Friday 2026-12-11 has M1; Sat 2026-12-12 study; Sun 2026-12-13 contingency
     await request(app.getHttpServer())

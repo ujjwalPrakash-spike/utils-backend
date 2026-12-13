@@ -24,13 +24,16 @@ export const createChapterSchema = z.object({
 
 export type CreateChapterInput = z.infer<typeof createChapterSchema>;
 
+const assignmentTarget = z.number().int().min(1).max(2_147_483_647);
+const revisionCount = z.number().int().min(0).max(2_147_483_647);
+
 export const createAssignmentSchema = z.object({
   milestoneCode: z.string().min(1).optional(),
   passNumber: z.number().int().min(1).default(1),
   kind: z.enum(['lectures', 'workbook', 'pyq', 'revision', 'notes']),
   resourceName: z.string().min(1),
   itemRange: z.string().optional(),
-  targetCount: z.number().int().min(1),
+  targetCount: assignmentTarget.optional(),
   completedCount: z.number().int().min(0).default(0),
   bookmark: z.string().optional(),
   flaggedItems: z.array(z.string()).default([]),
@@ -42,7 +45,7 @@ export const updateAssignmentSchema = z.object({
   milestoneCode: z.string().min(1).nullable().optional(),
   resourceName: z.string().min(1).optional(),
   itemRange: z.string().nullable().optional(),
-  targetCount: z.number().int().min(1).optional(),
+  targetCount: assignmentTarget.optional(),
   bookmark: z.string().nullable().optional(),
   flaggedItems: z.array(z.string()).optional(),
 });
@@ -82,25 +85,25 @@ export const logCeSessionSchema = z.object({
   manualConfidence: z.number().int().min(1).max(5).optional(),
   note: z.string().max(1000).optional(),
   clientRequestId: z.string().min(1),
-  items: z.array(ceSessionItemInputSchema).min(1),
+  revisionCount: revisionCount.optional(),
+  items: z.array(ceSessionItemInputSchema),
 });
 
 export type LogCeSessionInput = z.infer<typeof logCeSessionSchema>;
 
 export const correctCeSessionSchema = z.object({
   clientRequestId: z.string().min(1),
-  note: z.string().max(1000).optional(),
-  items: z
-    .array(
-      z.object({
-        assignmentId: z.string().uuid(),
-        inputMode: z.enum(['delta', 'cumulative']),
-        value: z.number().int().min(0),
-        bookmark: z.string().optional(),
-        flaggedItems: z.array(z.string()).optional(),
-      }),
-    )
-    .min(1),
+  note: z.string().max(1000).nullable().optional(),
+  revisionCount: revisionCount.optional(),
+  items: z.array(
+    z.object({
+      assignmentId: z.string().uuid(),
+      inputMode: z.enum(['delta', 'cumulative']),
+      value: z.number().int().min(0),
+      bookmark: z.string().optional(),
+      flaggedItems: z.array(z.string()).optional(),
+    }),
+  ),
 });
 
 export type CorrectCeSessionInput = z.infer<typeof correctCeSessionSchema>;

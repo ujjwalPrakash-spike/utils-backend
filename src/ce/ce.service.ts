@@ -94,7 +94,13 @@ export class CeService {
       throw new NotFoundException(`CE chapter "${chapterId}" not found.`);
     }
 
-    if (input.completedCount > input.targetCount) {
+    const targetCount =
+      input.targetCount ??
+      (input.kind === 'workbook' || input.kind === 'pyq' ? 50 : undefined);
+    if (targetCount === undefined) {
+      throw new BadRequestException('A target is required for this resource.');
+    }
+    if (input.completedCount > targetCount) {
       throw new BadRequestException(
         'completedCount cannot exceed targetCount.',
       );
@@ -120,7 +126,7 @@ export class CeService {
         kind: input.kind,
         resourceName: input.resourceName,
         itemRange: input.itemRange ?? null,
-        targetCount: input.targetCount,
+        targetCount,
         completedCount: input.completedCount,
         bookmark: input.bookmark ?? null,
         flaggedItems: input.flaggedItems,
@@ -131,54 +137,58 @@ export class CeService {
   }
 
   async updateAssignment(assignmentId: string, input: UpdateAssignmentInput) {
-    const [existing] = await this.repo.db
-      .select()
-      .from(ceAssignments)
-      .where(eq(ceAssignments.id, assignmentId))
-      .limit(1);
-    if (!existing) {
-      throw new NotFoundException(`Assignment "${assignmentId}" not found.`);
-    }
-
-    const nextTarget = input.targetCount ?? existing.targetCount;
-    if (existing.completedCount > nextTarget) {
-      throw new BadRequestException(
-        `targetCount (${nextTarget}) cannot be less than completedCount (${existing.completedCount}).`,
-      );
-    }
-
-    let nextMilestoneId = existing.milestoneId;
-    if (input.milestoneCode !== undefined) {
-      if (input.milestoneCode === null) {
-        nextMilestoneId = null;
-      } else {
-        const m = await this.repo.findMilestoneByCode(input.milestoneCode);
-        if (!m) {
-          throw new NotFoundException(
-            `Planning milestone "${input.milestoneCode}" not found.`,
-          );
-        }
-        nextMilestoneId = m.id;
+    return this.repo.db.transaction(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(ceAssignments)
+        .where(eq(ceAssignments.id, assignmentId))
+        .for('update');
+      if (!existing) {
+        throw new NotFoundException(`Assignment "${assignmentId}" not found.`);
       }
-    }
 
-    const [updated] = await this.repo.db
-      .update(ceAssignments)
-      .set({
-        milestoneId: nextMilestoneId,
-        resourceName: input.resourceName ?? existing.resourceName,
-        itemRange:
-          input.itemRange !== undefined ? input.itemRange : existing.itemRange,
-        targetCount: nextTarget,
-        bookmark:
-          input.bookmark !== undefined ? input.bookmark : existing.bookmark,
-        flaggedItems: input.flaggedItems ?? existing.flaggedItems,
-        updatedAt: new Date(),
-      })
-      .where(eq(ceAssignments.id, assignmentId))
-      .returning();
+      const nextTarget = input.targetCount ?? existing.targetCount;
+      if (existing.completedCount > nextTarget) {
+        throw new BadRequestException(
+          `targetCount (${nextTarget}) cannot be less than completedCount (${existing.completedCount}).`,
+        );
+      }
 
-    return updated;
+      let nextMilestoneId = existing.milestoneId;
+      if (input.milestoneCode !== undefined) {
+        if (input.milestoneCode === null) {
+          nextMilestoneId = null;
+        } else {
+          const m = await this.repo.findMilestoneByCode(input.milestoneCode);
+          if (!m) {
+            throw new NotFoundException(
+              `Planning milestone "${input.milestoneCode}" not found.`,
+            );
+          }
+          nextMilestoneId = m.id;
+        }
+      }
+
+      const [updated] = await tx
+        .update(ceAssignments)
+        .set({
+          milestoneId: nextMilestoneId,
+          resourceName: input.resourceName ?? existing.resourceName,
+          itemRange:
+            input.itemRange !== undefined
+              ? input.itemRange
+              : existing.itemRange,
+          targetCount: nextTarget,
+          bookmark:
+            input.bookmark !== undefined ? input.bookmark : existing.bookmark,
+          flaggedItems: input.flaggedItems ?? existing.flaggedItems,
+          updatedAt: new Date(),
+        })
+        .where(eq(ceAssignments.id, assignmentId))
+        .returning();
+
+      return updated;
+    });
   }
 
   async listChapters(subject?: string) {
@@ -310,6 +320,7 @@ export class CeService {
         recordedAt: s.recordedAt,
         manualConfidence: s.manualConfidence,
         note: s.note,
+        revisionCount: s.revisionCount,
         items: itemsBySessionId.get(s.id) ?? [],
       })),
     };
@@ -543,37 +554,44 @@ export class CeService {
   }
 
   async logStudyBurst(input: LogCeSessionInput) {
+    if (input.items.length === 0 && !input.revisionCount) {
+      throw new BadRequestException(
+        'Record at least one resource or revision.',
+      );
+    }
     const inputHash = this.hashObject({
       chapterId: input.chapterId,
       actualDate: input.actualDate,
       manualConfidence: input.manualConfidence ?? null,
       note: input.note ?? null,
       items: input.items,
+      ...(input.revisionCount ? { revisionCount: input.revisionCount } : {}),
     });
 
     return this.repo.db.transaction(async (tx) => {
-      const [existingSession] = await tx
-        .select()
-        .from(ceSessions)
-        .where(eq(ceSessions.clientRequestId, input.clientRequestId))
-        .limit(1);
-
-      if (existingSession) {
+      const findExisting = async () => {
+        const [existingSession] = await tx
+          .select()
+          .from(ceSessions)
+          .where(eq(ceSessions.clientRequestId, input.clientRequestId))
+          .limit(1);
+        if (!existingSession) return null;
         if (existingSession.inputHash !== inputHash) {
           throw new ConflictException(
             'clientRequestId was already used with different session input.',
           );
         }
-        const detail = await this.getChapterDetailInTx(
-          existingSession.chapterId,
-          tx,
-        );
         return {
           idempotent: true,
           session: existingSession,
-          chapter: detail,
+          chapter: await this.getChapterDetailInTx(
+            existingSession.chapterId,
+            tx,
+          ),
         };
-      }
+      };
+      const replay = await findExisting();
+      if (replay) return replay;
 
       const [chapter] = await tx
         .select()
@@ -603,10 +621,19 @@ export class CeService {
           actualDate: input.actualDate,
           manualConfidence: input.manualConfidence ?? null,
           note: input.note ?? null,
+          revisionCount: input.revisionCount ?? 0,
           clientRequestId: input.clientRequestId,
           inputHash,
         })
+        .onConflictDoNothing({ target: ceSessions.clientRequestId })
         .returning();
+      if (!session) {
+        const concurrentReplay = await findExisting();
+        if (concurrentReplay) return concurrentReplay;
+        throw new ConflictException(
+          'Could not resolve a concurrent study session.',
+        );
+      }
 
       const now = new Date();
       for (let idx = 0; idx < input.items.length; idx++) {
@@ -726,6 +753,7 @@ export class CeService {
           chapterId: chapter.id,
           actualDate: input.actualDate,
           itemCount: input.items.length,
+          revisionCount: session.revisionCount,
         },
         reason: input.note ?? null,
       });
@@ -740,6 +768,13 @@ export class CeService {
   }
 
   async correctStudySession(sessionId: string, input: CorrectCeSessionInput) {
+    if (
+      input.items.length === 0 &&
+      input.revisionCount === undefined &&
+      input.note === undefined
+    ) {
+      throw new BadRequestException('Provide a session correction.');
+    }
     return this.repo.db.transaction(async (tx) => {
       const [session] = await tx
         .select()
@@ -927,18 +962,36 @@ export class CeService {
         }
       }
 
+      const [updatedSession] = await tx
+        .update(ceSessions)
+        .set({
+          note: input.note !== undefined ? input.note : session.note,
+          revisionCount: input.revisionCount ?? session.revisionCount,
+        })
+        .where(eq(ceSessions.id, session.id))
+        .returning();
+
       await this.planningRepo.appendChangeEvent(tx, {
         entityType: 'ce_session',
         entityId: session.id,
         action: 'ce_session_corrected',
-        beforePayload: { items: beforeItems },
-        afterPayload: { items: afterItems, consequences },
+        beforePayload: {
+          items: beforeItems,
+          note: session.note,
+          revisionCount: session.revisionCount,
+        },
+        afterPayload: {
+          items: afterItems,
+          consequences,
+          note: updatedSession.note,
+          revisionCount: updatedSession.revisionCount,
+        },
         reason: input.note ?? null,
       });
 
       const detail = await this.getChapterDetailInTx(chapter.id, tx);
       return {
-        session,
+        session: updatedSession,
         consequences,
         chapter: detail,
       };
@@ -1263,9 +1316,7 @@ export class CeService {
     const [chapters, readiness, sessionRows] = await Promise.all([
       this.listChapters(),
       this.getReadinessLevels(),
-      this.repo.db
-        .select({ chapterId: ceSessions.chapterId })
-        .from(ceSessions),
+      this.repo.db.select({ chapterId: ceSessions.chapterId }).from(ceSessions),
     ]);
 
     const chaptersWithSessions = new Set(sessionRows.map((s) => s.chapterId));
@@ -1296,10 +1347,10 @@ export class CeService {
 
     const isUpNext = Boolean(
       currentChapter &&
-        !inProgressChapter &&
-        !activeScheduledChapter &&
-        currentChapter.approvedStartDate &&
-        currentChapter.approvedStartDate > todayKolkata,
+      !inProgressChapter &&
+      !activeScheduledChapter &&
+      currentChapter.approvedStartDate &&
+      currentChapter.approvedStartDate > todayKolkata,
     );
 
     return {

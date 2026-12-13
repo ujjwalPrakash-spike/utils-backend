@@ -64,6 +64,13 @@
       "when": 1796583220398,
       "tag": "0008_cloudy_mandrill",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797138141414,
+      "tag": "0009_ce_session_revisions",
+      "breakpoints": true
     }
   ]
 }

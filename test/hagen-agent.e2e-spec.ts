@@ -603,7 +603,11 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
               runInline: false,
             });
             queuedId = queued.run.id;
-            throw new GeminiAdapterError('rate_limit', 'Fixture rate limit', 17_000);
+            throw new GeminiAdapterError(
+              'rate_limit',
+              'Fixture rate limit',
+              17_000,
+            );
           },
         ],
         { key },
@@ -612,13 +616,17 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
         status: 'failed',
         errorCategory: 'rate_limit',
         validatedOutput: {
-          receipts: [expect.objectContaining({ operation: 'log_study_session' })],
+          receipts: [
+            expect.objectContaining({ operation: 'log_study_session' }),
+          ],
         },
       });
       expect(Date.parse(String(result.run.nextRetryAt)) - clock.millis).toBe(
         17_000,
       );
-      await expect(turns('Delay the coding assignment', [])).rejects.toMatchObject({
+      await expect(
+        turns('Delay the coding assignment', []),
+      ).rejects.toMatchObject({
         status: 429,
         response: { retryAt: new Date(clock.millis + 17_000).toISOString() },
       });
@@ -633,10 +641,66 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
       expect(await count()).toBe(4);
       clock.millis += 17_001;
       expect(await hagen.tickWorker()).toBe(false);
-      const fresh = await turns('What is my CE progress?', [finish('answered')]);
+      const fresh = await turns('What is my CE progress?', [
+        finish('answered'),
+      ]);
       expect(fresh.run.status).toBe('completed');
       expect(await count()).toBe(4);
       expect(await db.db.select().from(tables.ceSessions)).toHaveLength(1);
+    },
+  );
+
+  (live ? it.skip : it)(
+    'shares manual revision practice with Hagen and keeps it separate from the scheduled pass',
+    async () => {
+      const manual = await ce.logStudyBurst({
+        chapterId: chapter.id,
+        actualDate: TODAY,
+        clientRequestId: randomUUID(),
+        revisionCount: 1,
+        note: 'Revisit friction.',
+        items: [{ assignmentId: lecture.id, inputMode: 'delta', value: 3 }],
+      });
+      const result = await turns('Log two more informal revisions', [
+        detail(),
+        (context) => {
+          expect(JSON.stringify(context.toolResults)).toContain(
+            'Revisit friction.',
+          );
+          expect(JSON.stringify(context.toolResults)).toContain(
+            '"revisionCount":1',
+          );
+          return use('log_study_session', {
+            chapterId: chapter.id,
+            revisionCount: 2,
+            items: [],
+          });
+        },
+        finish(),
+      ]);
+      receipt(result, 'log_study_session');
+      const updated = await ce.getChapterDetail(chapter.id);
+      expect(
+        updated.sessions.reduce(
+          (total, session) => total + session.revisionCount,
+          0,
+        ),
+      ).toBe(3);
+      expect(await count()).toBe(4);
+      await noPassMutation();
+
+      await hagen.undoRunAction(result.run.id);
+      const afterUndo = await ce.getChapterDetail(chapter.id);
+      expect(
+        afterUndo.sessions.reduce(
+          (total, session) => total + session.revisionCount,
+          0,
+        ),
+      ).toBe(1);
+      expect(
+        afterUndo.sessions.find((session) => session.id === manual.session.id)
+          ?.note,
+      ).toBe('Revisit friction.');
     },
   );
 
@@ -695,7 +759,9 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
         },
       ];
       expect(await hagen.tickWorker()).toBe(true);
-      expect((await hagen.getRunStatus(latest.id)).run.status).toBe('completed');
+      expect((await hagen.getRunStatus(latest.id)).run.status).toBe(
+        'completed',
+      );
       clock.millis += 60_000;
       expect(await hagen.tickWorker()).toBe(false);
     },

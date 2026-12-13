@@ -127,7 +127,9 @@ function tool<T extends z.ZodType>(
 
 function sanitizeRow(row: Row | null) {
   if (!row) return null;
-  const { inputHash: _hash, clientRequestId: _key, ...result } = row;
+  const result = { ...row };
+  delete result.inputHash;
+  delete result.clientRequestId;
   return result;
 }
 
@@ -223,7 +225,7 @@ export class HagenTools {
             ceAssignments,
             'ce_assignments',
             row,
-            before.find((entry) => entry.id === row.id)!,
+            before.find((entry) => entry.id === row.id),
           ),
         ),
       )),
@@ -432,7 +434,11 @@ export class HagenTools {
           return {
             ...proposal,
             options: (proposal.options as unknown as HagenOptionSummary[]).map(
-              ({ schedulerOutput: _output, ...option }) => option,
+              (entry) => {
+                const option = { ...entry };
+                delete option.schedulerOutput;
+                return option;
+              },
             ),
           };
         },
@@ -533,12 +539,11 @@ export class HagenTools {
                   .omit({ milestoneUnitsDelta: true })
                   .strict(),
               )
-              .min(1)
               .max(12)
               .refine(uniqueItems),
           })
           .strict(),
-        'Record assignment progress through CE study sessions. “Three lectures” is delta 3; “up to lecture N / N total” is cumulative. Current pass only, existing assignment only, capped by its target. Does not complete chapter, pass or revision. Return committed counts and session ID.',
+        'Record assignment progress through CE study sessions. “Three lectures” is delta 3; “up to lecture N / N total” is cumulative. Use revisionCount for informal revision repetitions, separately from scheduled revisions. Current pass only for assignments, capped by their targets. Does not complete chapter, pass or revision. Return committed counts and session ID.',
         async (args, { key, asOf }) => {
           const [chapter] = await this.rows(
             ceChapters,
@@ -602,6 +607,7 @@ export class HagenTools {
               sessionId: result.session.id,
               chapterId: chapter.id,
               chapter: chapter.title,
+              revisionCount: result.session.revisionCount,
             },
             changes,
           };
@@ -661,6 +667,16 @@ export class HagenTools {
               'The corrected entry did not match the requested quantity.',
             );
           }
+          if (args.revisionCount !== undefined || args.note !== undefined) {
+            changes.push(
+              await this.change(
+                ceSessions,
+                'ce_sessions',
+                result.session,
+                session,
+              ),
+            );
+          }
           if (result.consequences.length) {
             const [chapter] = await this.rows(
               ceChapters,
@@ -715,7 +731,7 @@ export class HagenTools {
           })
           .strict(),
         'Update the requested resource name, range, target count, bookmark or flags. A target cannot fall below recorded completion. Returns the verified assignment patch.',
-        async ({ assignmentId, patch }, _ctx) => {
+        async ({ assignmentId, patch }) => {
           const [before] = await this.assignments([assignmentId], true);
           expect(before, 'Assignment not found.');
           const updated = await this.ce.updateAssignment(assignmentId, patch);

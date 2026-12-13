@@ -76,7 +76,7 @@ describe('Placement Prep and Social Life (e2e)', () => {
       .post('/auth/login')
       .send({ password: OWNER_PASSWORD })
       .expect(200);
-    authCookie = (loginRes.headers['set-cookie'] as string[])[0].split(';')[0];
+    authCookie = [loginRes.headers['set-cookie']].flat()[0].split(';')[0];
 
     // Seed Base Plan with placement DBMS companion milestone and Dec 12-14 capacities
     await request(app.getHttpServer())

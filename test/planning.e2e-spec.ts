@@ -150,7 +150,7 @@ describe('Planning Engine and Calendar (e2e)', () => {
       .post('/auth/login')
       .send({ password: OWNER_PASSWORD })
       .expect(200);
-    const setCookie = loginRes.headers['set-cookie'] as string[];
+    const setCookie = [loginRes.headers['set-cookie']].flat();
     authCookie = setCookie[0].split(';')[0];
   });
 

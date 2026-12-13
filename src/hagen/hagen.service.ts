@@ -36,7 +36,6 @@ import {
   boundedJson,
   latestProposal,
   runHagenAgent,
-  type AgentCall,
   type AgentCheckpoint,
   type AgentExchange,
 } from './hagen.graph';
@@ -167,14 +166,18 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
     return { idempotent: false, ...(await this.getRunStatus(run.id)) };
   }
 
-  private async replayRun(existing: HagenRunRecord, input: CreateHagenRunInput) {
+  private async replayRun(
+    existing: HagenRunRecord,
+    input: CreateHagenRunInput,
+  ) {
     if (
       existing.originalRequest !== input.originalRequest ||
       existing.trigger !== input.trigger ||
       existing.parentRunId !== (input.parentRunId ?? null) ||
       JSON.stringify(existing.preparedRequest?.targetDates ?? null) !==
         JSON.stringify(input.targetDates ?? null) ||
-      (existing.preparedRequest?.chapterId ?? null) !== (input.chapterId ?? null)
+      (existing.preparedRequest?.chapterId ?? null) !==
+        (input.chapterId ?? null)
     ) {
       throw new ConflictException(
         'This request ID belongs to a different Hagen request.',
@@ -826,7 +829,12 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
     const turns: Array<Record<string, unknown>> = [];
     const seen = new Set([run.id]);
     let parentId = run.parentRunId;
-    while (parentId && turns.length < 6 && seen.size <= 12 && !seen.has(parentId)) {
+    while (
+      parentId &&
+      turns.length < 6 &&
+      seen.size <= 12 &&
+      !seen.has(parentId)
+    ) {
       seen.add(parentId);
       const [parent] = await this.database.db
         .select()
@@ -1116,7 +1124,17 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       ) {
         for (const change of assignments) {
           results.push(
-            `${change.updated.resourceName}: ${change.previous?.completedCount} → ${change.updated.completedCount} of ${change.updated.targetCount}.`,
+            `${String(change.updated.resourceName)}: ${String(change.previous?.completedCount)} → ${String(change.updated.completedCount)} of ${String(change.updated.targetCount)}.`,
+          );
+        }
+        const session = result.changes.find(
+          (change) => change.table === 'ce_sessions',
+        );
+        const revisionCount = Number(session?.updated.revisionCount ?? 0);
+        const previousCount = Number(session?.previous?.revisionCount ?? 0);
+        if (revisionCount !== previousCount) {
+          results.push(
+            `Revision practice in this session: ${previousCount} → ${revisionCount}.`,
           );
         }
       } else if (call.name === 'complete_first_pass') {
@@ -1125,7 +1143,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         );
         results.push(
           chapter
-            ? `First pass recorded for ${chapter.updated.title}.`
+            ? `First pass recorded for ${String(chapter.updated.title)}.`
             : 'First-pass completion was already recorded.',
         );
       } else if (result.changes.length) {
@@ -1194,9 +1212,11 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         const items = result.changes.filter(
           (entry) => entry.table === 'ce_session_items',
         );
-        if (!session || !items.length) continue;
+        if (!session || (!items.length && !session.updated.revisionCount))
+          continue;
         const args = {
           sessionId: session.id,
+          ...(session.updated.revisionCount ? { revisionCount: 0 } : {}),
           items: items.map((item) => ({
             assignmentId: item.updated.assignmentId,
             inputMode: 'delta',
@@ -1211,9 +1231,12 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         if (
           correction.changes?.some(
             (entry) =>
-              entry.table === 'ce_session_items' &&
-              items.find((item) => item.id === entry.id)?.updated
-                .quantityDelta !== entry.previous?.quantityDelta,
+              (entry.table === 'ce_session_items' &&
+                items.find((item) => item.id === entry.id)?.updated
+                  .quantityDelta !== entry.previous?.quantityDelta) ||
+              (entry.table === 'ce_sessions' &&
+                session.updated.revisionCount !==
+                  entry.previous?.revisionCount),
           )
         ) {
           throw new ConflictException(

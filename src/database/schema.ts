@@ -484,6 +484,7 @@ export const ceSessions = pgTable('ce_sessions', {
     .defaultNow(),
   manualConfidence: integer('manual_confidence'),
   note: text('note'),
+  revisionCount: integer('revision_count').notNull().default(0),
   clientRequestId: text('client_request_id').notNull().unique(),
   inputHash: text('input_hash').notNull(),
 });
