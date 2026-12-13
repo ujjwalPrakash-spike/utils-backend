@@ -405,6 +405,169 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
     expect(due.get('DBMS')).toBe('2026-12-12');
   });
 
+  (live ? it.skip : it)(
+    'moves a zero-effort chapter deadline alongside its active resource',
+    async () => {
+      const before = await planning.getCurrentPlan();
+      const [study] = await db.db
+        .select()
+        .from(tables.milestones)
+        .where(eq(tables.milestones.code, 'ENG-1'));
+      const [marker] = await db.db
+        .insert(tables.milestones)
+        .values({
+          goalId: study.goalId,
+          code: 'ENG-DEADLINE',
+          title: 'Engineering Mechanics deadline',
+          kind: 'study',
+        })
+        .returning();
+      await db.db.insert(tables.milestoneSchedule).values({
+        planVersionId: before.version.id,
+        milestoneId: marker.id,
+        startDate: '2026-12-19',
+        dueDate: '2026-12-19',
+        originalEstimateDays: '0.5',
+        remainingEstimateDays: '0',
+      });
+      await db.db
+        .update(tables.ceChapters)
+        .set({ milestoneId: marker.id })
+        .where(eq(tables.ceChapters.id, chapter.id));
+      await db.db
+        .update(tables.ceAssignments)
+        .set({ milestoneId: study.id })
+        .where(eq(tables.ceAssignments.id, lecture.id));
+      const result = await turns(
+        'Move only Engineering Mechanics to 9 December',
+        [
+          find(),
+          detail(),
+          use('reschedule_chapter', {
+            chapterId: chapter.id,
+            objective: { date: '2026-12-09' },
+            propose: true,
+          }),
+          finish('approval_required'),
+        ],
+      );
+      expect(result.proposals[0]?.options[0]?.chapterSchedule).toMatchObject({
+        previousDeadline: '2026-12-19',
+        approvedDeadline: '2026-12-09',
+      });
+      await hagen.approveProposal(result.proposals[0].id, {
+        optionId: 'opt_apply_agent_plan',
+        approvalReason: 'Fixture approval',
+        idempotencyKey: randomUUID(),
+      });
+      const after = await planning.getCurrentPlan();
+      expect(
+        after.milestones.find((row) => row.code === marker.code)?.dueDate,
+      ).toBe('2026-12-09');
+      expect(
+        after.milestones.find((row) => row.code === study.code)?.dueDate,
+      ).toBe('2026-12-09');
+      expect(
+        after.milestones.filter((row) => ['SOM-1', 'DBMS'].includes(row.code)),
+      ).toEqual(
+        before.milestones.filter((row) => ['SOM-1', 'DBMS'].includes(row.code)),
+      );
+      expect(await count()).toBe(1);
+    },
+  );
+
+  (live ? it.skip : it)(
+    'shifts a date-filtered selection earlier or later without moving other work',
+    async () => {
+      const before = await planning.getCurrentPlan();
+      const result = await turns(
+        'Move the CE work due on 10 December one day later',
+        [
+          use('reschedule_milestones', {
+            scope: { type: 'workspace', workspace: 'ce' },
+            shiftDays: 1,
+            dueRange: { from: '2026-12-10', to: '2026-12-10' },
+            propose: true,
+          }),
+          finish('approval_required'),
+        ],
+      );
+      expect(result.proposals[0]?.options[0]?.movedMilestones).toEqual([
+        expect.objectContaining({ code: 'ENG-1', toDue: '2026-12-11' }),
+      ]);
+      await hagen.approveProposal(result.proposals[0].id, {
+        optionId: 'opt_apply_agent_plan',
+        approvalReason: 'Approved fixture shift',
+        idempotencyKey: randomUUID(),
+      });
+      const after = await planning.getCurrentPlan();
+      expect(
+        after.milestones.find((row) => row.code === 'ENG-1')?.dueDate,
+      ).toBe('2026-12-11');
+      expect(after.milestones.filter((row) => row.code !== 'ENG-1')).toEqual(
+        before.milestones.filter((row) => row.code !== 'ENG-1'),
+      );
+      const earlier = await turns(
+        'Now bring Mechanics of Solids one day earlier',
+        [
+          use('reschedule_milestones', {
+            scope: { type: 'subject', subject: 'Mechanics of Solids' },
+            shiftDays: -1,
+            propose: true,
+          }),
+          finish('approval_required'),
+        ],
+      );
+      expect(earlier.proposals[0]?.options[0]?.movedMilestones).toEqual([
+        expect.objectContaining({ code: 'SOM-1', toDue: '2026-12-17' }),
+      ]);
+    },
+  );
+
+  (live ? it.skip : it)(
+    'verifies chapter swaps and blocks a shift onto a full day',
+    async () => {
+      const blocked = await turns('Move Engineering Mechanics to 12 December', [
+        use('reschedule_milestones', {
+          scope: { type: 'milestones', ids: [chapter.milestoneId!] },
+          deadline: '2026-12-12',
+          propose: true,
+        }),
+        finish('blocked'),
+      ]);
+      expect(blocked.proposals).toHaveLength(0);
+      expect(blocked.run.forecasts?.[0].conflicts).toContain(
+        'There is not enough available study time on 2026-12-12.',
+      );
+      const result = await turns(
+        'Swap Engineering Mechanics with Mechanics of Solids',
+        [
+          use('swap_chapters', {
+            firstChapterId: chapter.id,
+            secondChapterId: other.id,
+            propose: true,
+          }),
+          finish('approval_required'),
+        ],
+      );
+      expect(await planning.getCurrentPlan()).toMatchObject({
+        version: { versionNumber: 1 },
+      });
+      await hagen.approveProposal(result.proposals[0].id, {
+        optionId: 'opt_apply_agent_plan',
+        approvalReason: 'Approve fixture swap',
+        idempotencyKey: randomUUID(),
+      });
+      const plan = await planning.getCurrentPlan();
+      const due = new Map(
+        plan.milestones.map((row) => [row.code, row.dueDate]),
+      );
+      expect(due.get('ENG-1')).toBe('2026-12-18');
+      expect(due.get('SOM-1')).toBe('2026-12-10');
+      expect(due.get('DBMS')).toBe('2026-12-12');
+    },
+  );
+
   const chapterDeadlineCases = [
     [
       'Set Engineering Mechanics to 12 December',
@@ -425,6 +588,75 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
       '2026-12-08',
     ],
   ] as const;
+  (live ? it.skip : it)(
+    'moves only late work in the requested workspace and waits for approval',
+    async () => {
+      const before = await planning.getCurrentPlan();
+      const result = await turns('Finish all CE milestones by 13 December', [
+        use('reschedule_milestones', {
+          scope: { type: 'workspace', workspace: 'ce' },
+          finishBy: '2026-12-13',
+          propose: true,
+        }),
+        finish('approval_required'),
+      ]);
+      const proposal = result.proposals[0];
+      expect(
+        proposal?.options[0]?.movedMilestones.map((move) => move.code),
+      ).toEqual(['SOM-1']);
+      expect(await planning.getCurrentPlan()).toEqual(before);
+      await hagen.approveProposal(proposal.id, {
+        optionId: 'opt_apply_agent_plan',
+        approvalReason: 'Move remaining CE work',
+        idempotencyKey: randomUUID(),
+      });
+      const after = await planning.getCurrentPlan();
+      expect(
+        after.milestones.find((row) => row.code === 'SOM-1')?.dueDate,
+      ).toBe('2026-12-13');
+      expect(after.milestones.filter((row) => row.code !== 'SOM-1')).toEqual(
+        before.milestones.filter((row) => row.code !== 'SOM-1'),
+      );
+    },
+  );
+  (live ? it.skip : it)(
+    'reports fixed work that prevents an all-workspaces deadline',
+    async () => {
+      const result = await turns('Finish all milestones by 11 December', [
+        use('reschedule_milestones', {
+          scope: { type: 'all' },
+          finishBy: '2026-12-11',
+          propose: true,
+        }),
+        finish('blocked'),
+      ]);
+      expect(result.proposals).toHaveLength(0);
+      expect(result.run.forecasts?.[0]).toMatchObject({
+        target: '2026-12-11',
+        feasible: false,
+        conflicts: ['DBMS is fixed and finishes on 2026-12-12.'],
+      });
+    },
+  );
+  (live ? it.skip : it)(
+    'forecasts a named subject without creating a proposal',
+    async () => {
+      const result = await turns(
+        'What is the earliest Engineering Mechanics can finish?',
+        [
+          use('reschedule_milestones', {
+            scope: { type: 'subject', subject: 'Engineering Mechanics' },
+            propose: false,
+          }),
+          finish('answered'),
+        ],
+      );
+      expect(result.proposals).toHaveLength(0);
+      expect(result.run.forecasts?.[0]).toMatchObject({
+        newFinish: '2026-12-07',
+      });
+    },
+  );
   (live ? it.skip.each(chapterDeadlineCases) : it.each(chapterDeadlineCases))(
     '%s',
     async (message, objective, approvedDeadline, forecast) => {

@@ -1,4 +1,5 @@
 import { addDays, diffDays, fromHalfUnits, toHalfUnits } from './date-utils';
+import { simulateDateShift, type DateShift } from './plan-date-shift';
 import {
   computeSchedule,
   type SchedulerInput,
@@ -6,9 +7,11 @@ import {
 } from './scheduler';
 
 export type PlanChange =
+  | DateShift
   | { type: 'free_dates'; dates: string[] }
   | { type: 'accelerate_ce'; days: number; goalIds: string[] }
   | { type: 'reorder'; first: string[]; before: string[] }
+  | { type: 'bulk_deadline'; milestoneIds: string[]; finishBy?: string }
   | {
       type: 'chapter_deadline';
       milestoneIds: string[];
@@ -28,6 +31,8 @@ export function simulatePlanChange(
   allowContingency: boolean,
   accelerationStartOffset = 0,
 ) {
+  if (change.type === 'date_shift')
+    return simulateDateShift(original, change, today, allowContingency);
   const isOpen = (m: SchedulerInput['milestones'][number]) =>
     m.status !== 'completed' &&
     m.status !== 'dropped' &&
@@ -49,6 +54,20 @@ export function simulatePlanChange(
           )
           .sort(order)
       : [];
+  const bulk = change.type === 'bulk_deadline' ? change : undefined;
+  const finishOf = (m: (typeof active)[number]) =>
+    Object.keys(m.allocatedDays).sort().at(-1) ?? m.dueDate;
+  const fitsExistingDeadline = (m: (typeof active)[number], deadline: string) =>
+    Object.entries(m.allocatedDays).reduce(
+      (capacity, [date, amount]) =>
+        date >= today && date <= deadline
+          ? capacity + toHalfUnits(amount)
+          : capacity,
+      0,
+    ) >= toHalfUnits(m.remainingEstimateDays) && finishOf(m) <= deadline;
+  const selected = bulk
+    ? active.filter((m) => bulk.milestoneIds.includes(m.id))
+    : [];
   const focus =
     change.type === 'accelerate_ce'
       ? syllabus
@@ -56,14 +75,20 @@ export function simulatePlanChange(
         ? active.filter((m) =>
             [...free].some((date) => (m.allocatedDays[date] ?? 0) > 0),
           )
-        : active.filter(
-            (m) =>
-              (change.type === 'chapter_deadline'
-                ? change.milestoneIds
-                : [...change.first, ...change.before]
-              ).includes(m.id) &&
-              (change.type !== 'chapter_deadline' || m.kind === 'study'),
-          );
+        : bulk
+          ? selected.filter(
+              (m) => !bulk.finishBy || !fitsExistingDeadline(m, bulk.finishBy),
+            )
+          : active.filter(
+              (m) =>
+                (change.type === 'chapter_deadline'
+                  ? change.milestoneIds
+                  : change.type === 'reorder'
+                    ? [...change.first, ...change.before]
+                    : []
+                ).includes(m.id) &&
+                (change.type !== 'chapter_deadline' || m.kind === 'study'),
+            );
   const deadlineChange = change.type === 'chapter_deadline';
   const anchor = deadlineChange
     ? ((change.chapterMilestoneId
@@ -72,14 +97,15 @@ export function simulatePlanChange(
       [...focus].sort((a, b) => b.dueDate.localeCompare(a.dueDate))[0])
     : undefined;
   const oldFinish =
-    anchor?.dueDate ??
+    (bulk ? selected.map(finishOf).sort().at(-1) : anchor?.dueDate) ??
     (deadlineChange ? focus : syllabus)
       .map((m) => m.dueDate)
       .sort()
       .at(-1) ??
     null;
-  const target =
-    oldFinish && change.type === 'accelerate_ce'
+  const target = bulk
+    ? (bulk.finishBy ?? null)
+    : oldFinish && change.type === 'accelerate_ce'
       ? addDays(oldFinish, -change.days)
       : oldFinish && deadlineChange
         ? 'date' in change.objective
@@ -103,6 +129,27 @@ export function simulatePlanChange(
     daysGained: 0,
     conflicts: [] as string[],
   });
+  if (bulk && target && target < today)
+    return {
+      ...unchanged(),
+      conflicts: ['The requested finish date has already passed.'],
+    };
+  if (bulk && !selected.length)
+    return {
+      ...unchanged(),
+      conflicts: ['There is no unfinished scheduled work in this scope.'],
+    };
+  if (bulk?.finishBy && focus.some((m) => m.policy === 'fixed'))
+    return {
+      ...unchanged(),
+      conflicts: focus
+        .filter((m) => m.policy === 'fixed')
+        .map((m) =>
+          target && finishOf(m) > target
+            ? `${m.title} is fixed and finishes on ${finishOf(m)}.`
+            : `${m.title} is fixed and has too little remaining scheduled time.`,
+        ),
+    };
   if (!focus.length)
     return deadlineChange
       ? {
@@ -110,11 +157,20 @@ export function simulatePlanChange(
           conflicts: ['This chapter has no remaining scheduled study work.'],
         }
       : unchanged();
-  if (deadlineChange && anchor && !focus.some((m) => m.id === anchor.id))
+  if (deadlineChange && anchor && anchor.policy === 'fixed')
+    return {
+      ...unchanged(),
+      conflicts: ['The chapter deadline is fixed.'],
+    };
+  if (
+    deadlineChange &&
+    anchor &&
+    ['completed', 'dropped'].includes(anchor.status)
+  )
     return {
       ...unchanged(),
       conflicts: [
-        'The chapter’s approved milestone has no remaining movable work.',
+        'The chapter deadline belongs to a completed or dropped milestone.',
       ],
     };
   if (
@@ -193,6 +249,14 @@ export function simulatePlanChange(
   const externalPred = (id: string) => {
     const m = byId.get(id)!;
     if (m.status === 'dropped') return null;
+    if (
+      deadlineChange &&
+      anchor?.id === id &&
+      target &&
+      !('finishBy' in change.objective) &&
+      !Object.keys(m.allocatedDays).length
+    )
+      return target;
     return (
       m.completedOn ?? Object.keys(m.allocatedDays).sort().at(-1) ?? m.dueDate
     );
@@ -233,7 +297,8 @@ export function simulatePlanChange(
     milestones: moving.map((m) => {
       const isTarget = focus.some((entry) => entry.id === m.id);
       const isAccelerated =
-        (change.type === 'accelerate_ce' || deadlineChange) && isTarget;
+        (change.type === 'accelerate_ce' || deadlineChange || Boolean(bulk)) &&
+        isTarget;
       const cutoff = isAccelerated
         ? addDays(today, accelerationStartOffset)
         : change.type === 'reorder' && isTarget
@@ -330,8 +395,11 @@ export function simulatePlanChange(
   if (conflicts.length) return { ...unchanged(), conflicts };
 
   const finish =
-    (deadlineChange ? focus : syllabus)
-      .map((m) => replacements.get(m.id)?.dueDate ?? m.dueDate)
+    (bulk ? selected : deadlineChange ? focus : syllabus)
+      .map(
+        (m) =>
+          replacements.get(m.id)?.dueDate ?? (bulk ? finishOf(m) : m.dueDate),
+      )
       .sort()
       .at(-1) ?? null;
   const daysGained = oldFinish && finish ? diffDays(finish, oldFinish) : 0;

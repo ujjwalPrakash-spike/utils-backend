@@ -8,6 +8,10 @@ Hagen’s chapter tool resolves a chapter and its linked active-pass study work 
 
 Approval checks the plan and facts again and verifies the persisted schedule. The proposal includes the chapter’s scope and expected deadline. Chapter rescheduling does not edit study history or change unrelated allocations. The underlying scheduler is deterministic and greedy, so a blocked allocation does not establish that wider redistribution is impossible.
 
+The `reschedule_milestones` tool works on a subject, workspace, explicit selection, or the whole plan when asked. An optional filter selects work by its current approved due date. It supports finishing by a date, shifting a selection earlier or later by an exact number of calendar days, setting exact milestone deadlines, and swapping two milestones. Without a move objective it gives a read-only forecast. `swap_chapters` exchanges two chapters' deadline and work slots together. The existing tools cover chapter ordering and freeing selected dates.
+
+Finish-by requests retain allocations that already meet the date. Exact shifts preserve the spacing of future work and the original past allocations. Fixed work, dependency conflicts, unavailable days and insufficient capacity prevent a proposal. Feasible proposals require explicit approval and revalidation.
+
 Calendar DSA counts come from linked problem records and unique problem IDs per date. The recommendation uses sheet-wide positions when unique. For section-relative positions it uses the original plan’s section starts and the recognized NeetCode sequence when appropriate. Ambiguous section order yields no automatic recommendation.
 
 ## Optional relational reads

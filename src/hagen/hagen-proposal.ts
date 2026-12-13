@@ -17,6 +17,9 @@ export interface HagenOptionSummary {
     forecastFinish: LocalDate;
   };
   chapterScope?: { deadlineMilestoneId: string | null; milestoneIds: string[] };
+  bulkScope?:
+    | { milestoneIds: string[]; finishBy: string }
+    | { milestoneIds: string[]; exactDeadlines: Record<string, string> };
   movedMilestones: Array<{
     code: string;
     title?: string;

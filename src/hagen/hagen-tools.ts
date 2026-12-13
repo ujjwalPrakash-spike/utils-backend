@@ -24,7 +24,7 @@ import {
 } from '../database/schema';
 import * as placementSchemas from '../placement/placement.schemas';
 import { PlacementService } from '../placement/placement.service';
-import { diffDays } from '../planning/date-utils';
+import { addDays, diffDays } from '../planning/date-utils';
 import {
   simulatePlanChange,
   type PlanChange,
@@ -99,9 +99,48 @@ const page = {
 };
 const empty = z.object({}).strict();
 const dated = { actualDate: localDateSchema.optional() };
+const bulkScopeSchema = z.discriminatedUnion('type', [
+  z
+    .object({
+      type: z.literal('workspace'),
+      workspace: z.enum(['ce', 'placement', 'social']),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('subject'),
+      subject: z.string().trim().min(1).max(120),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('milestones'),
+      ids: z.array(uuid).min(1).max(60),
+    })
+    .strict(),
+  z.object({ type: z.literal('all') }).strict(),
+]);
 const uniqueItems = (items: { assignmentId: string }[]) =>
   items.length <= 12 &&
   items.length === new Set(items.map((item) => item.assignmentId)).size;
+
+function chapterStudyIds(
+  chapter: Awaited<ReturnType<CeService['getChapterDetail']>>,
+) {
+  return [
+    ...new Set(
+      [
+        chapter.milestoneId,
+        ...chapter.assignments
+          .filter(
+            (row) =>
+              row.passNumber === chapter.currentPass && row.kind !== 'revision',
+          )
+          .map((row) => row.milestoneId),
+      ].filter((id): id is string => Boolean(id)),
+    ),
+  ];
+}
 
 function read<T extends z.ZodType>(
   schema: T,
@@ -251,6 +290,8 @@ export class HagenTools {
     asOf: string,
     propose: boolean,
     scopeLabel?: string,
+    bulkScope?: z.output<typeof bulkScopeSchema>,
+    dueRange?: { from?: string; to?: string },
   ) {
     const current = await this.plans.findCurrentPlanVersion();
     expect(current, 'There is no active Current Plan.');
@@ -264,17 +305,75 @@ export class HagenTools {
       change.goalIds = snapshot.goals
         .filter((goal) => goal.workspace === 'ce')
         .map((goal) => goal.id);
+    if (
+      (change.type === 'bulk_deadline' || change.type === 'date_shift') &&
+      bulkScope?.type === 'workspace'
+    ) {
+      const goalIds = new Set(
+        snapshot.goals
+          .filter((goal) => goal.workspace === bulkScope.workspace)
+          .map((goal) => goal.id),
+      );
+      change.milestoneIds = input.milestones
+        .filter((row) => goalIds.has(row.goalId))
+        .map((row) => row.id);
+    }
+    if (
+      (change.type === 'bulk_deadline' || change.type === 'date_shift') &&
+      bulkScope?.type === 'all'
+    )
+      change.milestoneIds = input.milestones.map((row) => row.id);
+    if (
+      (change.type === 'bulk_deadline' || change.type === 'date_shift') &&
+      bulkScope?.type === 'milestones'
+    )
+      expect(
+        change.milestoneIds.every((id) =>
+          input.milestones.some((row) => row.id === id),
+        ),
+        'One or more selected milestones are missing from the current plan.',
+      );
+    if (
+      dueRange &&
+      (change.type === 'bulk_deadline' || change.type === 'date_shift')
+    ) {
+      const scoped = new Set(change.milestoneIds);
+      change.milestoneIds = input.milestones
+        .filter(
+          (row) =>
+            scoped.has(row.id) &&
+            (!dueRange.from || row.dueDate >= dueRange.from) &&
+            (!dueRange.to || row.dueDate <= dueRange.to),
+        )
+        .map((row) => row.id);
+    }
+    if (change.type === 'date_shift' && change.milestoneIds.length) {
+      const markers = await this.rows(
+        ceChapters,
+        inArray(ceChapters.milestoneId, change.milestoneIds),
+      );
+      change.deadlineMarkers = markers
+        .filter(
+          (chapter) =>
+            !chapter.firstPassCompletedOn &&
+            typeof chapter.milestoneId === 'string',
+        )
+        .map((chapter) => chapter.milestoneId as string);
+    }
 
     const simulate = (useReserve: boolean) => {
       let candidate = simulatePlanChange(input, change, asOf, useReserve);
-      if (change.type === 'chapter_deadline') {
+      if (
+        change.type === 'chapter_deadline' ||
+        change.type === 'bulk_deadline'
+      ) {
         const { target, finish } = candidate;
         if (
           !target ||
           !finish ||
           !candidate.output ||
           finish >= target ||
-          'finishBy' in change.objective
+          (change.type === 'chapter_deadline' && 'finishBy' in change.objective)
         )
           return candidate;
         // Find the latest usable allocation without moving any other work.
@@ -381,11 +480,19 @@ export class HagenTools {
     if (output && change.type === 'chapter_deadline' && approvedDeadline) {
       const original =
         input.milestones.find((row) => row.id === change.chapterMilestoneId) ??
-        input.milestones.filter((row) => change.milestoneIds.includes(row.id) &&
-          row.kind === 'study' && row.status !== 'completed' && row.status !== 'dropped' &&
-          row.remainingEstimateDays > 0)
+        input.milestones
+          .filter(
+            (row) =>
+              change.milestoneIds.includes(row.id) &&
+              row.kind === 'study' &&
+              row.status !== 'completed' &&
+              row.status !== 'dropped' &&
+              row.remainingEstimateDays > 0,
+          )
           .sort((a, b) => b.dueDate.localeCompare(a.dueDate))[0];
-      const chapterMilestone = output.milestones.find((row) => row.milestoneId === original?.id);
+      const chapterMilestone = output.milestones.find(
+        (row) => row.milestoneId === original?.id,
+      );
       expect(
         chapterMilestone && original,
         'The proposed chapter schedule has no deadline milestone.',
@@ -406,6 +513,67 @@ export class HagenTools {
             ],
           },
         };
+      const blocks = input.dependencies.flatMap((edge) => {
+        if (
+          edge.successorId === original.id &&
+          !Object.keys(chapterMilestone.allocatedDays).length
+        ) {
+          const predecessor = input.milestones.find(
+            (row) => row.id === edge.predecessorId,
+          );
+          const predicted = output.milestones.find(
+            (row) => row.milestoneId === edge.predecessorId,
+          );
+          if (!predecessor || predecessor.status === 'dropped' || !predicted)
+            return [];
+          const finish =
+            predecessor.completedOn ??
+            Object.keys(predicted.allocatedDays).sort().at(-1) ??
+            predicted.dueDate;
+          if (approvedDeadline < addDays(finish, edge.handoffDays ?? 1))
+            return [
+              `This chapter’s deadline must follow ${predecessor.title}.`,
+            ];
+        }
+        if (
+          edge.predecessorId !== original.id ||
+          Object.keys(chapterMilestone.allocatedDays).length
+        )
+          return [];
+        const dependent = input.milestones.find(
+          (row) => row.id === edge.successorId,
+        );
+        const planned = output.milestones.find(
+          (row) => row.milestoneId === edge.successorId,
+        );
+        if (
+          !dependent ||
+          !planned ||
+          ['completed', 'dropped'].includes(dependent.status) ||
+          planned.startDate >= addDays(approvedDeadline, edge.handoffDays ?? 1)
+        )
+          return [];
+        return [
+          `${dependent.title} needs to start after this chapter’s deadline.`,
+        ];
+      });
+      if (blocks.length)
+        return {
+          data: {
+            chapter: scopeLabel,
+            oldFinish: best.oldFinish,
+            target: best.target,
+            newFinish: best.finish,
+            targetMet: false,
+            feasible: false,
+            conflicts: blocks,
+          },
+        };
+      if (
+        !Object.keys(chapterMilestone.allocatedDays).length &&
+        chapterMilestone.startDate > approvedDeadline
+      )
+        chapterMilestone.startDate = approvedDeadline;
       chapterMilestone.dueDate = approvedDeadline;
       chapterMilestone.moved ||= original.dueDate !== approvedDeadline;
     }
@@ -442,13 +610,30 @@ export class HagenTools {
         : change.type === 'reorder'
           ? 'Apply the requested chapter order'
           : change.type === 'chapter_deadline'
-            ? `Move ${scopeLabel} to ${approvedDeadline ?? best.finish ?? 'a new deadline'}`
-            : `Free ${datesFreed.join(', ')}`;
+            ? output && targetMet === true
+              ? `Move ${scopeLabel} to ${approvedDeadline ?? best.finish}`
+              : `Schedule check for ${scopeLabel}`
+            : change.type === 'bulk_deadline'
+              ? targetMet === true
+                ? `Finish ${scopeLabel} by ${best.target}`
+                : `Schedule check for ${scopeLabel}`
+              : change.type === 'date_shift'
+                ? !output
+                  ? `Schedule check for ${scopeLabel}`
+                  : 'swap' in change.objective ||
+                      'swapGroups' in change.objective
+                    ? 'Swap the two milestone deadlines'
+                    : 'deadline' in change.objective
+                      ? `Set ${scopeLabel} to ${change.objective.deadline}`
+                      : `Move ${scopeLabel} ${Math.abs(change.objective.shiftDays)} days ${change.objective.shiftDays < 0 ? 'earlier' : 'later'}`
+                : `Free ${datesFreed.join(', ')}`;
     const canPropose = Boolean(
       propose &&
       output &&
       changed.length &&
-      (change.type !== 'chapter_deadline' || targetMet === true),
+      ((change.type !== 'chapter_deadline' &&
+        change.type !== 'bulk_deadline') ||
+        targetMet === true),
     );
     const data = {
       currentVersion: current.versionNumber,
@@ -460,7 +645,16 @@ export class HagenTools {
         approvedDeadline,
         feasible: targetMet ?? Boolean(output),
       }),
-      newFinish: best.finish,
+      ...((change.type === 'bulk_deadline' || change.type === 'date_shift') && {
+        feasible: targetMet ?? Boolean(output),
+      }),
+      newFinish:
+        (change.type === 'chapter_deadline' ||
+          change.type === 'bulk_deadline') &&
+        !output &&
+        best.conflicts.length
+          ? null
+          : best.finish,
       daysGained: best.daysGained,
       targetMet,
       datesFreed,
@@ -470,7 +664,13 @@ export class HagenTools {
           ? [
               `The chapter cannot finish on ${best.target} with the available study days and fixed surrounding work. A feasible finish is ${best.finish}.`,
             ]
-          : best.conflicts,
+          : change.type === 'bulk_deadline' &&
+              targetMet === false &&
+              best.finish
+            ? [
+                `The selected work cannot finish by ${best.target} within the available study days. The earliest finish found was ${best.finish}.`,
+              ]
+            : best.conflicts,
       bufferDaysConsumed: output?.bufferDaysConsumed ?? 0,
       remainingBufferDays: output?.remainingBufferDays ?? null,
       approvalRequired: canPropose,
@@ -489,10 +689,14 @@ export class HagenTools {
             forecastFinish: best.finish,
           }
         : undefined;
-    if (change.type === 'chapter_deadline')
+    if (
+      change.type === 'chapter_deadline' ||
+      change.type === 'bulk_deadline' ||
+      change.type === 'date_shift'
+    )
       expect(
         changed.every((row) => change.milestoneIds.includes(row.milestoneId)),
-        'The simulation would change work outside the requested chapter.',
+        'The simulation would change work outside the requested scope.',
       );
     const proposal =
       canPropose && output
@@ -510,10 +714,25 @@ export class HagenTools {
                 protectedConflicts: [],
                 movedMilestones,
                 ...(chapterSchedule && { chapterSchedule }),
+                ...(change.type === 'bulk_deadline' &&
+                  change.finishBy && {
+                    bulkScope: {
+                      milestoneIds: change.milestoneIds,
+                      finishBy: change.finishBy,
+                    },
+                  }),
                 ...(change.type === 'chapter_deadline' && {
                   chapterScope: {
                     deadlineMilestoneId: deadlineMilestoneId ?? null,
                     milestoneIds: change.milestoneIds,
+                  },
+                }),
+                ...(change.type === 'date_shift' && {
+                  bulkScope: {
+                    milestoneIds: change.milestoneIds,
+                    exactDeadlines: Object.fromEntries(
+                      changed.map((row) => [row.milestoneId, row.dueDate]),
+                    ),
                   },
                 }),
                 schedulerOutput: output,
@@ -1206,19 +1425,7 @@ export class HagenTools {
         'Move only the identified CE chapter. Resolve and inspect it with find_chapters and get_chapter. Use date for an exact approved deadline, finishBy for a latest acceptable completion, shiftDays for a signed calendar-day shift of the approved deadline, or earliest=true for advice. Approval is required for changes.',
         async ({ chapterId, objective, propose }, ctx) => {
           const chapter = await this.ce.getChapterDetail(chapterId);
-          const linked = [
-            chapter.milestoneId,
-            ...chapter.assignments
-              .filter(
-                (row) =>
-                  row.passNumber === chapter.currentPass &&
-                  row.kind !== 'revision',
-              )
-              .map((row) => row.milestoneId),
-          ];
-          const milestoneIds = [
-            ...new Set(linked.filter((id): id is string => !!id)),
-          ];
+          const milestoneIds = chapterStudyIds(chapter);
           expect(
             milestoneIds.length,
             'This chapter has no linked study schedule.',
@@ -1233,6 +1440,162 @@ export class HagenTools {
             ctx.asOf,
             propose,
             chapter.title,
+          );
+        },
+      ),
+      swap_chapters: tool(
+        z
+          .object({
+            firstChapterId: uuid,
+            secondChapterId: uuid,
+            propose: z.boolean(),
+          })
+          .strict(),
+        'Exchange two resolved CE chapters’ planned slots and deadlines. Validate both sets of remaining study allocations, dependencies and capacity together. Use reorder_chapters if only their sequence should change. Requires approval.',
+        async ({ firstChapterId, secondChapterId, propose }, ctx) => {
+          expect(
+            firstChapterId !== secondChapterId,
+            'Choose two distinct chapters.',
+          );
+          const [first, second] = await Promise.all([
+            this.ce.getChapterDetail(firstChapterId),
+            this.ce.getChapterDetail(secondChapterId),
+          ]);
+          const left = chapterStudyIds(first);
+          const right = chapterStudyIds(second);
+          expect(
+            left.length &&
+              right.length &&
+              !left.some((id) => right.includes(id)),
+            'Both chapters need distinct linked study work.',
+          );
+          return this.schedule(
+            {
+              type: 'date_shift',
+              milestoneIds: [...left, ...right],
+              objective: {
+                swapGroups: [
+                  { ids: left, anchor: first.milestoneId },
+                  { ids: right, anchor: second.milestoneId },
+                ],
+              },
+            },
+            ctx.asOf,
+            propose,
+            `${first.title} and ${second.title}`,
+          );
+        },
+      ),
+      reschedule_milestones: tool(
+        z
+          .object({
+            scope: bulkScopeSchema,
+            finishBy: localDateSchema.optional(),
+            shiftDays: z
+              .number()
+              .int()
+              .min(-365)
+              .max(365)
+              .refine((days) => days !== 0)
+              .optional(),
+            deadline: localDateSchema.optional(),
+            swap: z.literal(true).optional(),
+            dueRange: z
+              .object({
+                from: localDateSchema.optional(),
+                to: localDateSchema.optional(),
+              })
+              .strict()
+              .refine(
+                (range) => !range.from || !range.to || range.from <= range.to,
+              )
+              .optional(),
+            propose: z.boolean(),
+          })
+          .strict()
+          .refine(
+            (args) =>
+              [args.finishBy, args.shiftDays, args.deadline, args.swap].filter(
+                (value) => value !== undefined,
+              ).length <= 1,
+          )
+          .refine(
+            (args) =>
+              !args.swap ||
+              (args.scope.type === 'milestones' &&
+                args.scope.ids.length === 2 &&
+                args.scope.ids[0] !== args.scope.ids[1] &&
+                !args.dueRange),
+          ),
+        'Preview an explicit subject, workspace, or milestone selection. Choose one: finishBy (inclusive latest completion), shiftDays (signed calendar days, negative earlier), deadline (exact new date for selected milestones), or swap=true (two distinct explicit milestone IDs). dueRange optionally filters by existing approved due dates. With no objective, forecast the earliest finish. Exact shifts preserve the spacing of remaining allocated days and report conflicts. Use type=all only when explicitly authorized for every workspace. Changes require approval.',
+        async (
+          { scope, finishBy, shiftDays, deadline, swap, dueRange, propose },
+          ctx,
+        ) => {
+          let ids = scope.type === 'milestones' ? scope.ids : [];
+          if (scope.type === 'subject') {
+            const chapters = await this.rows(
+              ceChapters,
+              eq(ceChapters.subject, scope.subject),
+            );
+            expect(
+              chapters.length,
+              'Find the exact subject name with find_chapters first.',
+            );
+            const assignments = await this.rows(
+              ceAssignments,
+              inArray(
+                ceAssignments.chapterId,
+                chapters.map((row) => row.id),
+              ),
+            );
+            const passes = new Map(
+              chapters.map((row) => [row.id, row.currentPass]),
+            );
+            ids = [
+              ...new Set(
+                [
+                  ...chapters.map((row) => row.milestoneId),
+                  ...assignments
+                    .filter(
+                      (row) =>
+                        row.kind !== 'revision' &&
+                        row.passNumber === passes.get(row.chapterId as string),
+                    )
+                    .map((row) => row.milestoneId),
+                ].filter((id): id is string => typeof id === 'string'),
+              ),
+            ];
+          }
+          const label =
+            scope.type === 'subject'
+              ? scope.subject
+              : scope.type === 'workspace'
+                ? {
+                    ce: 'CE preparation',
+                    placement: 'placement preparation',
+                    social: 'social plans',
+                  }[scope.workspace]
+                : scope.type === 'milestones'
+                  ? 'the selected milestones'
+                  : 'all remaining milestones';
+          const objective =
+            shiftDays !== undefined
+              ? { shiftDays }
+              : deadline
+                ? { deadline }
+                : swap
+                  ? { swap }
+                  : null;
+          return this.schedule(
+            objective
+              ? { type: 'date_shift', milestoneIds: ids, objective }
+              : { type: 'bulk_deadline', milestoneIds: ids, finishBy },
+            ctx.asOf,
+            propose && Boolean(finishBy || objective),
+            label,
+            scope,
+            dueRange,
           );
         },
       ),

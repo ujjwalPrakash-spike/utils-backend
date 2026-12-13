@@ -26,6 +26,7 @@ import {
 } from '../database/schema';
 import { PlanningRepository } from '../planning/planning.repository';
 import { PlanningService } from '../planning/planning.service';
+import { toHalfUnits } from '../planning/date-utils';
 import {
   GEMINI_ADAPTER,
   GeminiAdapterError,
@@ -75,6 +76,8 @@ const schedulePreviewTools = new Set([
   'free_dates',
   'reorder_chapters',
   'reschedule_chapter',
+  'reschedule_milestones',
+  'swap_chapters',
 ]);
 
 @Injectable()
@@ -375,6 +378,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           const visible = { ...option };
           delete visible.schedulerOutput;
           delete visible.chapterScope;
+          delete visible.bulkScope;
           return visible;
         }),
       })),
@@ -689,6 +693,58 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           )
             throw new ConflictException(
               'This proposal does not match the requested chapter change.',
+            );
+        }
+        if (selected.bulkScope) {
+          const objective = selected.bulkScope;
+          const today = this.clock.todayKolkata();
+          const scope = new Set(objective.milestoneIds);
+          const oldSchedules = new Map(
+            snapshot.schedules.map((row) => [row.milestoneId, row]),
+          );
+          const statuses = new Map(
+            snapshot.milestones.map((row) => [row.id, row.status]),
+          );
+          const matches = output.milestones.every((row) => {
+            const old = oldSchedules.get(row.milestoneId);
+            if (!old) return false;
+            if (
+              'exactDeadlines' in objective &&
+              Object.hasOwn(objective.exactDeadlines, row.milestoneId)
+            )
+              return (
+                scope.has(row.milestoneId) &&
+                row.dueDate === objective.exactDeadlines[row.milestoneId]
+              );
+            if (
+              'finishBy' in objective &&
+              scope.has(row.milestoneId) &&
+              !['completed', 'dropped'].includes(
+                statuses.get(row.milestoneId) ?? '',
+              ) &&
+              row.remainingEstimateDays > 0
+            )
+              return (
+                (Object.keys(row.allocatedDays).sort().at(-1) ?? row.dueDate) <=
+                  objective.finishBy &&
+                Object.entries(row.allocatedDays).reduce(
+                  (amount, [date, units]) =>
+                    date >= today && date <= objective.finishBy
+                      ? amount + toHalfUnits(units)
+                      : amount,
+                  0,
+                ) >= toHalfUnits(row.remainingEstimateDays)
+              );
+            return (
+              old.startDate === row.startDate &&
+              old.dueDate === row.dueDate &&
+              this.hashObject(old.allocatedDays) ===
+                this.hashObject(row.allocatedDays)
+            );
+          });
+          if (!matches)
+            throw new ConflictException(
+              'This proposal does not match the requested milestone scope and date.',
             );
         }
         newVersion = await this.planningService.commitApprovedPlanVersionInTx(
