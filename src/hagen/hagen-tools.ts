@@ -244,7 +244,12 @@ export class HagenTools {
     ];
   }
 
-  private async schedule(change: PlanChange, asOf: string, propose: boolean) {
+  private async schedule(
+    change: PlanChange,
+    asOf: string,
+    propose: boolean,
+    scopeLabel?: string,
+  ) {
     const current = await this.plans.findCurrentPlanVersion();
     expect(current, 'There is no active Current Plan.');
     const snapshot = await this.plans.loadPlanSnapshot(current);
@@ -260,6 +265,26 @@ export class HagenTools {
 
     const simulate = (useReserve: boolean) => {
       let candidate = simulatePlanChange(input, change, asOf, useReserve);
+      if (change.type === 'chapter_deadline') {
+        const { target, finish } = candidate;
+        if (!target || !finish || !candidate.output || finish >= target)
+          return candidate;
+        // Find the latest usable allocation without moving any other work.
+        let low = 1;
+        let high = Math.min(730, diffDays(asOf, target));
+        while (low <= high) {
+          const offset = Math.floor((low + high) / 2);
+          const trial = simulatePlanChange(input, change, asOf, useReserve, offset);
+          if (trial.output && trial.finish && trial.finish <= target) {
+            candidate = trial;
+            if (trial.finish === target) return candidate;
+            low = offset + 1;
+          } else {
+            high = offset - 1;
+          }
+        }
+        return candidate;
+      }
       if (
         change.type !== 'accelerate_ce' ||
         !candidate.target ||
@@ -307,12 +332,17 @@ export class HagenTools {
     const ordinary = simulate(false);
     const withReserve =
       !ordinary.output ||
+      (change.type === 'chapter_deadline' &&
+        ordinary.target !== null && ordinary.finish !== ordinary.target) ||
       (ordinary.target && ordinary.finish && ordinary.finish > ordinary.target)
         ? simulate(true)
         : null;
     const best =
       withReserve?.output &&
-      (!ordinary.output || withReserve.daysGained > ordinary.daysGained)
+      (!ordinary.output ||
+        (change.type === 'chapter_deadline' && ordinary.target
+          ? withReserve.finish === ordinary.target
+          : withReserve.daysGained > ordinary.daysGained))
         ? withReserve
         : ordinary;
     const output = best.output;
@@ -342,16 +372,27 @@ export class HagenTools {
       };
     });
     const targetMet =
-      best.target && best.finish ? best.finish <= best.target : null;
+      best.target && best.finish
+        ? change.type === 'chapter_deadline'
+          ? best.finish === best.target
+          : best.finish <= best.target
+        : null;
     const label =
       change.type === 'accelerate_ce'
         ? `Finish CE ${best.daysGained} day(s) earlier on ${best.finish}`
         : change.type === 'reorder'
           ? 'Apply the requested chapter order'
-          : `Free ${datesFreed.join(', ')}`;
+          : change.type === 'chapter_deadline'
+            ? `Move ${scopeLabel} to ${best.finish ?? 'a new deadline'}`
+            : `Free ${datesFreed.join(', ')}`;
+    const canPropose = Boolean(
+      propose && output && changed.length &&
+        (change.type !== 'chapter_deadline' || targetMet === true),
+    );
     const data = {
       currentVersion: current.versionNumber,
       label,
+      ...(scopeLabel && { chapter: scopeLabel }),
       oldFinish: best.oldFinish,
       target: best.target,
       newFinish: best.finish,
@@ -359,13 +400,16 @@ export class HagenTools {
       targetMet,
       datesFreed,
       movedMilestones,
-      conflicts: best.conflicts,
+      conflicts:
+        change.type === 'chapter_deadline' && targetMet === false && output
+          ? [`The chapter cannot finish on ${best.target} with the available study days and fixed surrounding work. A feasible finish is ${best.finish}.`]
+          : best.conflicts,
       bufferDaysConsumed: output?.bufferDaysConsumed ?? 0,
       remainingBufferDays: output?.remainingBufferDays ?? null,
-      approvalRequired: Boolean(propose && output && changed.length),
+      approvalRequired: canPropose,
     };
     const proposal =
-      propose && output && changed.length
+      canPropose && output
         ? {
             basePlanVersionId: current.id,
             factRevision: this.planning.computeFactRevision(snapshot),
@@ -1005,13 +1049,42 @@ export class HagenTools {
             propose: z.boolean(),
           })
           .strict(),
-        'Target finishing the full remaining CE syllabus earlier by the specified calendar days. Preserves order, recorded progress, other workspace work and protected dates. Returns requested and feasible finish, shortfall, and reserve use. Set propose=true for an actionable change requiring approval.',
+        'Only for an explicitly requested change to the full remaining CE syllabus. Never use for one chapter or subject. Preserves order, progress and protected dates. Requires approval.',
         ({ daysEarlier, propose }, ctx) =>
           this.schedule(
             { type: 'accelerate_ce', days: daysEarlier, goalIds: [] },
             ctx.asOf,
             propose,
           ),
+      ),
+      reschedule_chapter: tool(
+        z.object({
+          chapterId: uuid,
+          objective: z.union([
+            z.object({ date: localDateSchema }).strict(),
+            z.object({ shiftDays: z.number().int().min(-365).max(365).refine((value) => value !== 0) }).strict(),
+            z.object({ earliest: z.literal(true) }).strict(),
+          ]),
+          propose: z.boolean(),
+        }).strict(),
+        'Move an identified CE chapter, and only that chapter. Use a local deadline date, a signed calendar-day shift relative to its approved deadline (negative for earlier), or earliest=true for advice. Resolve the chapter ID with find_chapters first. If the exact date cannot be met, returns a feasible alternative without a proposal. Approval is required for changes.',
+        async ({ chapterId, objective, propose }, ctx) => {
+          const chapter = await this.ce.getChapterDetail(chapterId);
+          const linked = [
+            chapter.milestoneId,
+            ...chapter.assignments
+              .filter((row) => row.passNumber === chapter.currentPass && row.kind !== 'revision')
+              .map((row) => row.milestoneId),
+          ];
+          const milestoneIds = [...new Set(linked.filter((id): id is string => !!id))];
+          expect(milestoneIds.length, 'This chapter has no linked study schedule.');
+          return this.schedule(
+            { type: 'chapter_deadline', milestoneIds, objective },
+            ctx.asOf,
+            propose,
+            chapter.title,
+          );
+        },
       ),
       reorder_chapters: tool(
         z

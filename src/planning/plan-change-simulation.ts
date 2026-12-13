@@ -8,7 +8,12 @@ import {
 export type PlanChange =
   | { type: 'free_dates'; dates: string[] }
   | { type: 'accelerate_ce'; days: number; goalIds: string[] }
-  | { type: 'reorder'; first: string[]; before: string[] };
+  | { type: 'reorder'; first: string[]; before: string[] }
+  | {
+      type: 'chapter_deadline';
+      milestoneIds: string[];
+      objective: { date: string } | { shiftDays: number } | { earliest: true };
+    };
 
 /** Replan the affected work, preserving other calendars, recorded work and hard dependencies. */
 export function simulatePlanChange(
@@ -47,17 +52,27 @@ export function simulatePlanChange(
             [...free].some((date) => (m.allocatedDays[date] ?? 0) > 0),
           )
         : active.filter((m) =>
-            [...change.first, ...change.before].includes(m.id),
+            (change.type === 'chapter_deadline'
+              ? change.milestoneIds
+              : [...change.first, ...change.before]
+            ).includes(m.id),
           );
+  const deadlineChange = change.type === 'chapter_deadline';
   const oldFinish =
-    syllabus
+    (deadlineChange ? focus : syllabus)
       .map((m) => m.dueDate)
       .sort()
       .at(-1) ?? null;
   const target =
     oldFinish && change.type === 'accelerate_ce'
       ? addDays(oldFinish, -change.days)
-      : null;
+      : oldFinish && deadlineChange
+        ? 'date' in change.objective
+          ? change.objective.date
+          : 'shiftDays' in change.objective
+            ? addDays(oldFinish, change.objective.shiftDays)
+            : null
+        : null;
   const affected = new Set(
     focus
       .filter((m) => m.policy === 'movable' || change.type === 'free_dates')
@@ -72,6 +87,15 @@ export function simulatePlanChange(
     conflicts: [] as string[],
   });
   if (!focus.length) return unchanged();
+  if (deadlineChange && (focus.some((m) => m.policy === 'fixed') || (target && target < today)))
+    return {
+      ...unchanged(),
+      conflicts: [
+        target && target < today
+          ? 'The requested deadline has already passed.'
+          : 'This chapter has fixed study work that needs a separate change.',
+      ],
+    };
   if (change.type === 'reorder') {
     for (const ids of [change.first, change.before]) {
       if (!focus.some((m) => ids.includes(m.id)))
@@ -91,7 +115,7 @@ export function simulatePlanChange(
 
   // Freeing a day or changing chapter order may push downstream work. During
   // acceleration external deadlines stay anchored to their existing dates.
-  if (change.type !== 'accelerate_ce') {
+  if (change.type === 'free_dates' || change.type === 'reorder') {
     for (let expanded = true; expanded;) {
       expanded = false;
       for (const edge of original.dependencies) {
@@ -159,7 +183,8 @@ export function simulatePlanChange(
     dependencies,
     milestones: moving.map((m) => {
       const isTarget = focus.some((entry) => entry.id === m.id);
-      const isAccelerated = change.type === 'accelerate_ce' && isTarget;
+      const isAccelerated =
+        (change.type === 'accelerate_ce' || deadlineChange) && isTarget;
       const cutoff = isAccelerated
         ? addDays(today, accelerationStartOffset)
         : change.type === 'reorder' && isTarget
@@ -167,9 +192,10 @@ export function simulatePlanChange(
           : m.startDate;
       const externalStarts = original.dependencies
         .filter((d) => d.successorId === m.id && !affected.has(d.predecessorId))
-        .map((d) => externalPred(d.predecessorId))
-        .filter((date): date is string => date !== null)
-        .map((date) => addDays(date, 1));
+        .flatMap((edge) => {
+          const date = externalPred(edge.predecessorId);
+          return date ? [addDays(date, edge.handoffDays ?? 1)] : [];
+        });
       const startDate = [today, cutoff, ...externalStarts].sort().at(-1)!;
       const dueDate =
         m.policy === 'fixed'
@@ -229,7 +255,10 @@ export function simulatePlanChange(
       externalPred(edge.predecessorId);
     const successorStart =
       replacements.get(successor.id)?.startDate ?? successor.startDate;
-    if (predecessorFinish && successorStart <= predecessorFinish) {
+    if (
+      predecessorFinish &&
+      successorStart < addDays(predecessorFinish, edge.handoffDays ?? 1)
+    ) {
       conflicts.push(
         `${successor.title} must start after ${byId.get(edge.predecessorId)!.title}.`,
       );
@@ -250,7 +279,7 @@ export function simulatePlanChange(
   if (conflicts.length) return { ...unchanged(), conflicts };
 
   const finish =
-    syllabus
+    (deadlineChange ? focus : syllabus)
       .map((m) => replacements.get(m.id)?.dueDate ?? m.dueDate)
       .sort()
       .at(-1) ?? null;
