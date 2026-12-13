@@ -11,7 +11,12 @@ export type PlanChange =
   | { type: 'free_dates'; dates: string[] }
   | { type: 'accelerate_ce'; days: number; goalIds: string[] }
   | { type: 'reorder'; first: string[]; before: string[] }
-  | { type: 'bulk_deadline'; milestoneIds: string[]; finishBy?: string }
+  | {
+      type: 'bulk_deadline';
+      milestoneIds: string[];
+      finishBy?: string;
+      repackOnTime?: boolean;
+    }
   | {
       type: 'chapter_deadline';
       milestoneIds: string[];
@@ -100,7 +105,10 @@ export function simulatePlanChange(
           )
         : bulk
           ? selected.filter(
-              (m) => !bulk.finishBy || !fitsExistingDeadline(m, bulk.finishBy),
+              (m) =>
+                bulk.repackOnTime ||
+                !bulk.finishBy ||
+                !fitsExistingDeadline(m, bulk.finishBy),
             )
           : active.filter((m) =>
               (change.type === 'chapter_deadline'

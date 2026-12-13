@@ -17,6 +17,9 @@ import { AppConfigService } from '../config/app-config.service';
 import { DatabaseService } from '../database/database.service';
 import {
   ceRevisions,
+  dsaAttempts,
+  dsaProblems,
+  dsaSheets,
   hagenMemory,
   hagenProposals,
   hagenRuns,
@@ -79,7 +82,20 @@ const schedulePreviewTools = new Set([
   'reschedule_chapter',
   'reschedule_milestones',
   'swap_chapters',
+  'schedule_placement_cadence',
 ]);
+
+function visibleProposalOption(value: Record<string, unknown>) {
+  const {
+    schedulerOutput,
+    chapterScope,
+    bulkScope,
+    placementCadence,
+    ...visible
+  } = value;
+  const cadence = placementCadence as HagenOptionSummary['placementCadence'];
+  return cadence ? { ...visible, placementDays: cadence.days } : visible;
+}
 
 @Injectable()
 export class HagenService implements OnModuleInit, OnModuleDestroy {
@@ -375,13 +391,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       },
       proposals: proposals.map((proposal) => ({
         ...proposal,
-        options: proposal.options.map((option) => {
-          const visible = { ...option };
-          delete visible.schedulerOutput;
-          delete visible.chapterScope;
-          delete visible.bulkScope;
-          return visible;
-        }),
+        options: proposal.options.map(visibleProposalOption),
       })),
     };
   }
@@ -457,7 +467,10 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
     if (!proposal) {
       throw new NotFoundException(`Hagen proposal "${proposalId}" not found.`);
     }
-    return proposal;
+    return {
+      ...proposal,
+      options: proposal.options.map(visibleProposalOption),
+    };
   }
 
   async approveProposal(proposalId: string, input: ApproveHagenProposalInput) {
@@ -610,6 +623,9 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
 
       const datesElapsed =
         selected.datesFreed.some((date) => date < this.clock.todayKolkata()) ||
+        selected.placementCadence?.days.some(
+          (day) => day.date < this.clock.todayKolkata(),
+        ) ||
         selected.openedDates?.some(
           ({ date }) => date < this.clock.todayKolkata(),
         ) ||
@@ -667,6 +683,56 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           throw new BadRequestException(
             'This option has no validated schedule.',
           );
+        if (selected.placementCadence) {
+          const cadence = selected.placementCadence;
+          const [sheet] = await tx
+            .select({ id: dsaSheets.id })
+            .from(dsaSheets)
+            .where(eq(dsaSheets.id, cadence.sheetId))
+            .for('update');
+          const ids = cadence.problems.map((row) => row.id);
+          if (!sheet || !ids.length)
+            throw new ConflictException(
+              'The placement sheet changed. Preview the cadence again.',
+            );
+          const problems = await tx
+            .select({
+              id: dsaProblems.id,
+              milestoneId: dsaProblems.milestoneId,
+            })
+            .from(dsaProblems)
+            .where(
+              inArray(dsaProblems.milestoneId, [
+                ...new Set(cadence.problems.map((row) => row.milestoneId)),
+              ]),
+            )
+            .for('update');
+          const solved = await tx
+            .selectDistinct({ id: dsaAttempts.problemId })
+            .from(dsaAttempts)
+            .where(
+              and(
+                inArray(dsaAttempts.problemId, ids),
+                inArray(dsaAttempts.outcome, [
+                  'solved_independently',
+                  'solved_with_help',
+                ]),
+                lte(dsaAttempts.actualDate, this.clock.todayKolkata()),
+              ),
+            );
+          const expected = new Map(
+            cadence.problems.map((row) => [row.id, row.milestoneId]),
+          );
+          if (
+            problems.length !== ids.length ||
+            problems.some((row) => row.milestoneId !== expected.get(row.id)) ||
+            this.hashObject(solved.map((row) => row.id).sort()) !==
+              this.hashObject([...cadence.solved].sort())
+          )
+            throw new ConflictException(
+              'Placement progress changed. Preview the cadence again.',
+            );
+        }
         if (
           selected.openedDates?.some(
             ({ date, capacityUnits }) =>
@@ -774,8 +840,8 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
             snapshot,
             output,
             approvalReason: input.approvalReason,
-            freedDates: selected.datesFreed,
             openedDates: selected.openedDates,
+            placementCadence: selected.placementCadence,
           },
         );
         await this.planningRepo.appendChangeEvent(tx, {
@@ -788,6 +854,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
             versionNumber: newVersion.versionNumber,
             datesFreed: selected.datesFreed,
             openedDates: selected.openedDates,
+            placementDays: selected.placementCadence?.days,
           },
           reason: input.approvalReason,
         });
@@ -812,6 +879,13 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         );
         if (
           !verified ||
+          selected.placementCadence?.additions.some((addition) => {
+            const row = byMilestone.get(addition.id);
+            return (
+              row?.dueDate !== addition.date ||
+              row?.allocatedDays?.[addition.date] !== 0.5
+            );
+          }) ||
           selected.openedDates?.some(
             ({ date, capacityUnits }) =>
               !plan.capacities.some(
@@ -821,11 +895,17 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
                   Number(day.capacityUnits) === capacityUnits,
               ),
           ) ||
-          !selected.datesFreed.every(
-            (date) =>
-              !plan.capacities.some(
-                (row) => row.date === date && Number(row.capacityUnits) !== 0,
-              ),
+          selected.datesFreed.some((date) =>
+            plan.schedules.some(
+              (row) =>
+                (row.allocatedDays?.[date] ?? 0) > 0 &&
+                plan.milestones.some(
+                  (milestone) =>
+                    milestone.id === row.milestoneId &&
+                    milestone.status !== 'completed' &&
+                    milestone.status !== 'dropped',
+                ),
+            ),
           )
         ) {
           throw new Error(
@@ -1124,24 +1204,32 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         .limit(3);
       const checkpoint = parent.contextRefs?.agent as
         AgentCheckpoint | undefined;
+      const summary = parent.validatedOutput?.summary;
       turns.push({
-        user: parent.originalRequest,
-        assistant: parent.validatedOutput?.summary,
+        user: parent.originalRequest.slice(0, 900),
+        assistant:
+          typeof summary === 'string' ? summary.slice(0, 400) : undefined,
         outcome: parent.validatedOutput?.outcome,
         clarification: parent.validatedOutput?.clarificationQuestion,
         status: parent.status,
         proposals,
-        tools: checkpoint?.exchanges.slice(-6).map((exchange) => ({
+        tools: checkpoint?.exchanges.slice(-2).map((exchange) => ({
           name: exchange.call.name,
-          args: exchange.call.args,
+          args: boundedJson(exchange.call.args, 350),
           result:
             'error' in exchange.result
               ? exchange.result.error
-              : boundedJson(exchange.result.data, 1000),
+              : boundedJson(exchange.result.data, 350),
         })),
       });
     }
-    return turns.reverse();
+    let size = 0;
+    return turns
+      .filter((turn) => {
+        size += JSON.stringify(turn).length;
+        return size <= 8_000;
+      })
+      .reverse();
   }
 
   private async executeAgentRun(run: HagenRunRecord) {
@@ -1227,8 +1315,8 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           today: run.contextCutoff,
           trigger: run.trigger,
           requestFields: run.preparedRequest,
-          conversation: boundedJson(turns, 17_000),
-          preferences: boundedJson(preferences, 5000),
+          conversation: boundedJson(turns, 8_000),
+          preferences: boundedJson(preferences, 2500),
         },
         catalog,
         signal,

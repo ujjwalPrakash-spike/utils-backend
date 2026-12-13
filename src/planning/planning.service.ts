@@ -45,12 +45,13 @@ import {
 } from './planning.repository';
 import {
   computeSchedule,
-  type DayPurpose,
   type MilestonePolicy,
   type MilestoneStatus,
   type SchedulerInput,
   type SchedulerOutput,
 } from './scheduler';
+import { studyCapacity } from './study-capacity';
+import type { PlacementCadence } from './placement-cadence';
 
 @Injectable()
 export class PlanningService {
@@ -177,11 +178,7 @@ export class PlanningService {
           predecessorId: milestoneByCode.get(d.predecessorCode)!.id,
           successorId: milestoneByCode.get(d.successorCode)!.id,
         })),
-        capacities: input.capacities.map((c) => ({
-          date: c.date,
-          capacityUnits: c.capacityUnits,
-          purpose: c.purpose,
-        })),
+        capacities: input.capacities.map(studyCapacity),
       };
 
       const scheduleOutput = computeSchedule(schedulerInput);
@@ -226,7 +223,7 @@ export class PlanningService {
       }
 
       await tx.insert(dayCapacity).values(
-        input.capacities.map((c) => ({
+        schedulerInput.capacities.map((c) => ({
           planVersionId: version.id,
           date: c.date,
           capacityUnits: String(c.capacityUnits),
@@ -693,6 +690,7 @@ export class PlanningService {
   }
 
   async updateCurrentCapacity(input: UpdateCapacityInput) {
+    input = { ...input, ...studyCapacity(input) };
     return this.repo.db.transaction(async (tx) => {
       let currentVersion = await this.repo.lockCurrentPlanVersion(tx);
       if (!currentVersion) {
@@ -1178,7 +1176,8 @@ export class PlanningService {
         }
       }
 
-      const totalHalf = toHalfUnits(Number(cap.capacityUnits));
+      const normalized = studyCapacity(cap);
+      const totalHalf = toHalfUnits(normalized.capacityUnits);
       const placement = items.flatMap(
         (item) => problemsByMilestone.get(item.milestoneId) ?? [],
       );
@@ -1187,14 +1186,11 @@ export class PlanningService {
       ];
       return {
         date: cap.date,
-        purpose: cap.purpose,
+        purpose: normalized.purpose,
         consumedAsContingency: cap.consumedAsContingency,
-        capacityUnits: Number(cap.capacityUnits),
+        capacityUnits: normalized.capacityUnits,
         usedUnits: fromHalfUnits(usedHalf),
-        remainingUnits:
-          cap.purpose === 'unavailable'
-            ? 0
-            : Math.max(0, fromHalfUnits(totalHalf - usedHalf)),
+        remainingUnits: Math.max(0, fromHalfUnits(totalHalf - usedHalf)),
         items,
         placement: {
           milestoneIds: items
@@ -1261,11 +1257,7 @@ export class PlanningService {
         predecessorId: milestoneById.get(d.predecessorId)!.id,
         successorId: milestoneById.get(d.successorId)!.id,
       })),
-      capacities: snapshot.capacities.map((c) => ({
-        date: c.date,
-        capacityUnits: Number(c.capacityUnits),
-        purpose: c.purpose as DayPurpose,
-      })),
+      capacities: snapshot.capacities.map(studyCapacity),
     };
   }
 
@@ -1288,13 +1280,12 @@ export class PlanningService {
         estimateDays: number;
         allocatedDays: Record<string, number>;
       }>;
-      freedDates?: string[];
       openedDates?: { date: string; capacityUnits: number }[];
+      placementCadence?: PlacementCadence;
     },
   ): Promise<PlanVersionRecord> {
     const { currentHead, snapshot, output, approvalReason } = params;
     const additions = params.additions ?? [];
-    const freedSet = new Set(params.freedDates ?? []);
     const opened = new Map(
       params.openedDates?.map((day) => [day.date, day.capacityUnits]),
     );
@@ -1357,6 +1348,31 @@ export class PlanningService {
       });
     }
 
+    for (const add of params.placementCadence?.additions ?? []) {
+      await tx.insert(milestones).values({
+        id: add.id,
+        goalId: add.goalId,
+        code: `DSA-${add.id}`,
+        title: add.title,
+        kind: 'dsa_question',
+      });
+      await tx
+        .update(dsaProblems)
+        .set({ milestoneId: add.id })
+        .where(eq(dsaProblems.id, add.problemId));
+      newScheduleRows.push({
+        planVersionId: newVersion.id,
+        milestoneId: add.id,
+        startDate: add.date,
+        dueDate: add.date,
+        originalEstimateDays: '0.5',
+        remainingEstimateDays: '0.5',
+        remainingEstimateAppliesAt: null,
+        policy: 'movable',
+        allocatedDays: { [add.date]: 0.5 },
+      });
+    }
+
     if (newScheduleRows.length > 0) {
       await tx.insert(milestoneSchedule).values(newScheduleRows);
     }
@@ -1408,22 +1424,17 @@ export class PlanningService {
 
     const consumedContingencySet = new Set(output.consumedContingencyDates);
     await tx.insert(dayCapacity).values(
-      snapshot.capacities.map((c) => ({
-        planVersionId: newVersion.id,
-        date: c.date,
-        capacityUnits: opened.has(c.date)
-          ? String(opened.get(c.date))
-          : freedSet.has(c.date)
-            ? '0'
-            : c.capacityUnits,
-        purpose: opened.has(c.date)
-          ? 'study'
-          : freedSet.has(c.date)
-            ? 'unavailable'
-            : c.purpose,
-        consumedAsContingency:
-          c.consumedAsContingency || consumedContingencySet.has(c.date),
-      })),
+      snapshot.capacities.map((c) => {
+        const day = studyCapacity(c);
+        return {
+          planVersionId: newVersion.id,
+          date: c.date,
+          capacityUnits: String(opened.get(c.date) ?? day.capacityUnits),
+          purpose: opened.has(c.date) ? 'study' : day.purpose,
+          consumedAsContingency:
+            c.consumedAsContingency || consumedContingencySet.has(c.date),
+        };
+      }),
     );
 
     return newVersion;
@@ -1434,7 +1445,7 @@ export class PlanningService {
     scheduledOverride?: Array<{ allocatedDays: Record<string, number> }>,
   ): Map<string, number> {
     const remaining = new Map<string, number>();
-    for (const c of snapshot.capacities) {
+    for (const c of snapshot.capacities.map(studyCapacity)) {
       const usable =
         c.purpose === 'study' || c.purpose === 'protected_revision'
           ? toHalfUnits(Number(c.capacityUnits))
@@ -1490,9 +1501,7 @@ export class PlanningService {
       capacities: [...snapshot.capacities]
         .sort((a, b) => compareDates(a.date, b.date))
         .map((c) => ({
-          date: c.date,
-          capacityUnits: Number(c.capacityUnits),
-          purpose: c.purpose,
+          ...studyCapacity(c),
           consumedAsContingency: c.consumedAsContingency,
         })),
     };
@@ -1555,9 +1564,7 @@ export class PlanningService {
         successorCode: milestoneCodeById.get(d.successorId) ?? d.successorId,
       })),
       capacities: snapshot.capacities.map((c) => ({
-        date: c.date,
-        capacityUnits: Number(c.capacityUnits),
-        purpose: c.purpose,
+        ...studyCapacity(c),
         consumedAsContingency: c.consumedAsContingency,
       })),
     };

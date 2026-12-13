@@ -406,6 +406,48 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
   });
 
   (live ? it.skip : it)(
+    'uses the next June and scopes a phase proposal to the selected goal',
+    async () => {
+      const before = await planning.getCurrentPlan();
+      const [goal] = await db.db
+        .select()
+        .from(tables.goals)
+        .where(eq(tables.goals.workspace, 'ce'));
+      await db.db
+        .update(tables.goals)
+        .set({ title: 'Initial syllabus' })
+        .where(eq(tables.goals.id, goal.id));
+      const forecast = await turns('What if I finish Phase 1 by June?', [
+        use('list_plan_goals'),
+        use('reschedule_milestones', {
+          scope: { type: 'goal', goalId: goal.id },
+          finishByMonth: { month: 6 },
+          propose: false,
+        }),
+        finish('answered'),
+      ]);
+      expect(forecast.run.forecasts?.[0]?.target).toBe('2027-06-30');
+      expect(forecast.proposals).toHaveLength(0);
+      const proposal = await turns('Finish Phase 1 by December 13', [
+        use('reschedule_milestones', {
+          scope: { type: 'goal', goalId: goal.id },
+          finishBy: '2026-12-13',
+          propose: true,
+        }),
+        finish('approval_required'),
+      ]);
+      expect(
+        proposal.proposals[0].options[0].movedMilestones.map(
+          (move) => move.code,
+        ),
+      ).toEqual(['SOM-1']);
+      expect((await planning.getCurrentPlan()).milestones).toEqual(
+        before.milestones,
+      );
+    },
+  );
+
+  (live ? it.skip : it)(
     'moves a zero-effort chapter deadline alongside its active resource',
     async () => {
       const before = await planning.getCurrentPlan();
@@ -660,25 +702,6 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
             sql`${tables.dayCapacity.date} between ${TODAY} and ${'2026-12-19'}`,
           ),
         );
-      const blocked = await turns(
-        'shift my deadline for engineering mechanics to 19th dec 2026',
-        [
-          find(),
-          detail(),
-          use('reschedule_chapter', {
-            chapterId: chapter.id,
-            objective: { date: '2026-12-19' },
-            keepAvailability: true,
-            propose: true,
-          }),
-          finish('answered', 'It cannot be moved before March.'),
-        ],
-      );
-      expect(blocked.proposals).toHaveLength(0);
-      expect(blocked.run.validatedOutput?.summary).toContain(
-        'There is zero study capacity',
-      );
-      expect(blocked.run.validatedOutput?.summary).not.toContain('March');
       const result = await turns(
         'for engineering mechanics set the deadline to 19th dec',
         [
@@ -698,8 +721,7 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
           .sort(),
       ).toEqual(['ENG-1', 'ENG-PRACTICE', 'ENG-REVISION']);
       const reopened = result.proposals[0]?.options[0]?.openedDates ?? [];
-      expect(reopened.length).toBeGreaterThan(0);
-      expect(reopened.length).toBeLessThan(13);
+      expect(reopened).toHaveLength(0);
       expect(
         (
           await planning.getCalendar({
@@ -707,7 +729,9 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
             to: '2026-12-19',
             privacy: false,
           })
-        ).days.every((day) => day.capacityUnits === 0),
+        ).days.every(
+          (day) => day.capacityUnits === 1 && day.purpose === 'study',
+        ),
       ).toBe(true);
       expect((await ce.getChapterDetail(chapter.id)).approvedDeadline).toBe(
         '2026-12-23',
@@ -997,6 +1021,157 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
     await noPassMutation();
   });
 
+  async function seedCadence() {
+    const plan = await planning.getCurrentPlan();
+    const [goal] = await db.db
+      .select()
+      .from(tables.goals)
+      .where(eq(tables.goals.workspace, 'placement'));
+    const [batch] = await db.db
+      .insert(tables.milestones)
+      .values({
+        code: 'DSA-CADENCE',
+        title: 'Two array questions',
+        kind: 'dsa_batch',
+        goalId: goal.id,
+      })
+      .returning();
+    await db.db.insert(tables.milestoneSchedule).values({
+      planVersionId: plan.version.id,
+      milestoneId: batch.id,
+      startDate: '2026-12-09',
+      dueDate: '2026-12-09',
+      originalEstimateDays: '0.5',
+      remainingEstimateDays: '0.5',
+      allocatedDays: { '2026-12-09': 0.5 },
+    });
+    return (
+      await module.get(PlacementService).createSheet({
+        code: 'CADENCE',
+        title: 'Practice sheet',
+        sourceLabel: 'Fixture',
+        isFixture: false,
+        startDate: TODAY,
+        targetDate: '2026-12-24',
+        timedSetTargetPct: 70,
+        problems: ['Valid Anagram', 'Contains Duplicate'].map(
+          (title, index) => ({
+            problemCode: `cadence-${index}`,
+            section: 'Arrays',
+            position: index + 1,
+            title,
+            sourceUrl: 'https://leetcode.com/',
+            milestoneCode: batch.code,
+            flaggedForRevisit: false,
+          }),
+        ),
+      })
+    ).sheet;
+  }
+
+  it.each([
+    'Put one DSA question per day on December 7 and 8, please.',
+    '7th to 8th Dec, keep placement to 1 question daily',
+    'Make me a calendar plan for 1 placement problem each day today and tomorrow.',
+  ])('%s', async (prompt) => {
+    const sheet = await seedCadence();
+    const before = await planning.getCurrentPlan();
+    const result = await turns(prompt, [
+      use('schedule_placement_cadence', {
+        sheetId: sheet.id,
+        from: TODAY,
+        to: '2026-12-08',
+        questionsPerDay: 1,
+        propose: true,
+      }),
+      finish('approval_required'),
+    ]);
+    const proposal = result.proposals[0];
+    expect(proposal?.options[0]).toMatchObject({
+      placementDays: [
+        { date: TODAY, questions: ['Valid Anagram'] },
+        { date: '2026-12-08', questions: ['Contains Duplicate'] },
+      ],
+    });
+    expect(await planning.getCurrentPlan()).toEqual(before);
+    await hagen.approveProposal(proposal.id, {
+      optionId: 'opt_apply_agent_plan',
+      approvalReason: 'Approve daily placement cadence',
+      idempotencyKey: randomUUID(),
+    });
+    const calendar = await planning.getCalendar({
+      from: TODAY,
+      to: '2026-12-09',
+      privacy: false,
+    });
+    expect(
+      calendar.days.map((day) =>
+        day.placement.problems.map((row) => row.title),
+      ),
+    ).toEqual([['Valid Anagram'], ['Contains Duplicate'], []]);
+    expect(
+      (await planning.getCurrentPlan()).milestones.filter(
+        (row) => row.code.startsWith('ENG') || row.code === 'DBMS',
+      ),
+    ).toEqual(
+      before.milestones.filter(
+        (row) => row.code.startsWith('ENG') || row.code === 'DBMS',
+      ),
+    );
+  });
+
+  (live ? it.skip : it)(
+    'rejects an overbooked cadence and requires a fresh preview after progress changes',
+    async () => {
+      const sheet = await seedCadence();
+      const blocked = await turns('Put one DSA question on December 12', [
+        use('schedule_placement_cadence', {
+          sheetId: sheet.id,
+          from: '2026-12-12',
+          to: '2026-12-12',
+          questionsPerDay: 1,
+          propose: true,
+        }),
+        finish('blocked'),
+      ]);
+      expect(blocked.proposals).toHaveLength(0);
+      expect(blocked.run.forecasts?.[0]?.conflicts[0]).toMatch(
+        /no half-day slot/,
+      );
+      const ready = await turns('Put one DSA question today and tomorrow', [
+        use('schedule_placement_cadence', {
+          sheetId: sheet.id,
+          from: TODAY,
+          to: '2026-12-08',
+          questionsPerDay: 1,
+          propose: true,
+        }),
+        finish('approval_required'),
+      ]);
+      await module.get(PlacementService).logSession({
+        sheetId: sheet.id,
+        actualDate: TODAY,
+        isTimedSet: false,
+        clientRequestId: randomUUID(),
+        attempts: [
+          {
+            problemCode: 'cadence-0',
+            outcome: 'solved_independently',
+            isRevisit: false,
+          },
+        ],
+      });
+      await expect(
+        hagen.approveProposal(ready.proposals[0].id, {
+          optionId: 'opt_apply_agent_plan',
+          approvalReason: 'Approve stale cadence',
+          idempotencyKey: randomUUID(),
+        }),
+      ).rejects.toThrow(/Placement progress changed/);
+      expect((await planning.getCurrentPlan()).version.versionNumber).toBe(1);
+    },
+  );
+
   it.each(completePrompts)('%s', async (request) => {
     await db.db
       .update(tables.ceAssignments)
@@ -1071,7 +1246,14 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
           eq(tables.dayCapacity.date, '2026-12-10'),
         ),
       );
-    expect(Number(date.capacityUnits)).toBe(0);
+    expect(Number(date.capacityUnits)).toBe(1);
+    expect(date.purpose).toBe('study');
+    const calendar = await planning.getCalendar({
+      from: '2026-12-10',
+      to: '2026-12-10',
+      privacy: false,
+    });
+    expect(calendar.days[0].items).toHaveLength(0);
   });
 
   it.each(calculations)('%s', async (request) => {

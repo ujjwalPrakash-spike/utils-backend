@@ -72,7 +72,14 @@ export class WeeklyReviewService {
     // 2. CE workspace summary
     const ceGoals = snapshot?.goals.filter((g) => g.workspace === 'ce') ?? [];
     const protectedCeGoal =
-      ceGoals.find((g) => g.isProtected) ?? ceGoals[0] ?? null;
+      ceGoals.find(
+        (g) => g.title.trim().toLowerCase() === 'initial syllabus',
+      ) ??
+      ceGoals
+        .filter((g) => g.isProtected)
+        .sort((a, b) => a.targetDate.localeCompare(b.targetDate))[0] ??
+      ceGoals[0] ??
+      null;
 
     const ceMilestones =
       snapshot?.milestones.filter((m) =>
@@ -82,7 +89,11 @@ export class WeeklyReviewService {
       (snapshot?.schedules ?? []).map((s) => [s.milestoneId, s]),
     );
 
-    const maxCeDueDate = ceMilestones.reduce<string | null>((maxD, m) => {
+    const syllabusMilestones = ceMilestones.filter(
+      (m) => m.goalId === protectedCeGoal?.id,
+    );
+    const maxCeDueDate = syllabusMilestones.reduce<string | null>((maxD, m) => {
+      if (m.status === 'dropped') return maxD;
       const due = schedByMilestoneId.get(m.id)?.dueDate ?? null;
       if (!due) return maxD;
       return !maxD || compareDates(due, maxD) > 0 ? due : maxD;
@@ -222,7 +233,13 @@ export class WeeklyReviewService {
     const stillOpenOverdue = (snapshot?.milestones ?? [])
       .filter((m) => {
         if (m.status === 'completed' || m.status === 'dropped') return false;
-        const due = schedByMilestoneId.get(m.id)?.dueDate;
+        const schedule = schedByMilestoneId.get(m.id);
+        if (
+          m.kind === 'dsa_batch' &&
+          Number(schedule?.remainingEstimateDays) === 0
+        )
+          return false;
+        const due = schedule?.dueDate;
         return Boolean(due && compareDates(due, asOfDate) < 0);
       })
       .map((m) => ({

@@ -37,8 +37,10 @@ import {
 import { PlanningRepository } from '../planning/planning.repository';
 import { localDateSchema } from '../planning/planning.schemas';
 import { PlanningService } from '../planning/planning.service';
+import { planPlacementCadence } from '../planning/placement-cadence';
 import { halfDayUnitsSchema } from '../planning/planning.schemas';
 import { computeSchedule } from '../planning/scheduler';
+import { studyCapacity } from '../planning/study-capacity';
 import * as socialSchemas from '../social/social.schemas';
 import { SocialService } from '../social/social.service';
 import { WeeklyReviewService } from '../weekly-review/weekly-review.service';
@@ -105,6 +107,7 @@ const page = {
 const empty = z.object({}).strict();
 const dated = { actualDate: localDateSchema.optional() };
 const bulkScopeSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('goal'), goalId: uuid }).strict(),
   z
     .object({
       type: z.literal('workspace'),
@@ -296,7 +299,6 @@ export class HagenTools {
     bulkScope?: z.output<typeof bulkScopeSchema>,
     dueRange?: { from?: string; to?: string },
     openedDates?: NonNullable<HagenOptionSummary['openedDates']>,
-    keepAvailability = false,
   ) {
     const current = await this.plans.findCurrentPlanVersion();
     expect(current, 'There is no active Current Plan.');
@@ -315,10 +317,10 @@ export class HagenTools {
           openedDates.every(
             ({ date }) =>
               date >= asOf &&
-              input.capacities.some(
+              snapshot.capacities.some(
                 (day) =>
                   day.date === date &&
-                  day.capacityUnits === 0 &&
+                  Number(day.capacityUnits) === 0 &&
                   day.purpose === 'unavailable',
               ),
           ),
@@ -351,6 +353,17 @@ export class HagenTools {
       );
       change.milestoneIds = input.milestones
         .filter((row) => goalIds.has(row.goalId))
+        .map((row) => row.id);
+    }
+    if (
+      (change.type === 'bulk_deadline' || change.type === 'date_shift') &&
+      bulkScope?.type === 'goal'
+    ) {
+      const goal = snapshot.goals.find((row) => row.id === bulkScope.goalId);
+      expect(goal, 'The selected goal is missing from the current plan.');
+      scopeLabel = goal.title;
+      change.milestoneIds = input.milestones
+        .filter((row) => row.goalId === goal.id)
         .map((row) => row.id);
     }
     if (
@@ -639,7 +652,9 @@ export class HagenTools {
               : `Schedule check for ${scopeLabel}`
             : change.type === 'bulk_deadline'
               ? targetMet === true
-                ? `Finish ${scopeLabel} by ${best.target}`
+                ? change.repackOnTime
+                  ? `Replan all remaining ${scopeLabel} work to finish by ${best.target}`
+                  : `Finish ${scopeLabel} by ${best.target}`
                 : `Schedule check for ${scopeLabel}`
               : change.type === 'date_shift'
                 ? !output
@@ -776,65 +791,77 @@ export class HagenTools {
           }
         : undefined;
     if (
-      !proposal &&
-      propose &&
-      !keepAvailability &&
-      !openedDates?.length &&
-      change.type === 'chapter_deadline' &&
-      best.target &&
-      chapterBlockers.length
+      change.type === 'bulk_deadline' &&
+      bulkScope?.type === 'goal' &&
+      change.finishBy &&
+      !change.repackOnTime &&
+      !dueRange &&
+      !targetMet
     ) {
-      const deadline = best.target;
-      const candidates = input.capacities
-        .filter(
-          (slot) =>
-            slot.date >= asOf &&
-            slot.date <= deadline &&
-            slot.purpose === 'unavailable' &&
-            slot.capacityUnits === 0,
-        )
-        .map(({ date }) => ({ date, capacityUnits: 1 }));
-      if (candidates.length && candidates.length <= 14) {
-        const alternative = await this.schedule(
-          change,
-          asOf,
-          true,
-          scopeLabel,
-          undefined,
-          undefined,
-          candidates,
-          true,
-        );
-        const option = alternative.proposal?.options[0];
-        if (option?.schedulerOutput) {
-          const scheduled = option.schedulerOutput.milestones;
-          const required = candidates.flatMap(({ date }) => {
-            const capacityUnits = scheduled.reduce(
-              (sum, row) => sum + (row.allocatedDays[date] ?? 0),
-              0,
-            );
-            return capacityUnits > 0 ? [{ date, capacityUnits }] : [];
-          });
-          if (required.length) {
-            option.openedDates = required;
-            option.label = `${option.label} and reopen ${required.length} ${required.length === 1 ? 'study date' : 'study dates'}`;
-            return {
-              data: {
-                ...alternative.data,
-                openedDates: required,
-                label: option.label,
-              },
-              proposal: alternative.proposal,
-            };
-          }
-        }
-      }
+      const repacked = await this.schedule(
+        { ...change, repackOnTime: true },
+        asOf,
+        propose,
+        scopeLabel,
+        bulkScope,
+      );
+      if (repacked.data.targetMet === true) return repacked;
     }
     return { data, proposal };
   }
 
   registry(): Record<string, Tool> {
     return {
+      list_plan_goals: read(
+        empty,
+        'List current goals and protected target dates without retrieving the full calendar. Resolve CE Phase 1 to Initial syllabus when present. Use goal scope to move only that phase.',
+        async () => {
+          const head = await this.plans.findCurrentPlanVersion();
+          expect(head, 'There is no active Current Plan.');
+          const snapshot = await this.plans.loadPlanSnapshot(head);
+          return snapshot.goals.map(
+            ({ id, title, workspace, targetDate, isProtected }) => ({
+              id,
+              title,
+              workspace,
+              targetDate,
+              isProtected,
+            }),
+          );
+        },
+      ),
+      list_ce_chapter_forecasts: read(
+        z.object({ lowConfidenceOnly: z.boolean().default(false) }).strict(),
+        'Read first-pass chapter deadlines and confidence in one call. Confidence 1 or 2 means low confidence and can indicate difficulty. Confidence 4 or 5 is high confidence. Unrated chapters are not classified as easy or difficult.',
+        async ({ lowConfidenceOnly }) => {
+          const chapters = await this.ce.listChapters();
+          return {
+            unratedCount: chapters.filter(
+              (chapter) => chapter.manualConfidence == null,
+            ).length,
+            chapters: chapters
+              .filter(
+                (chapter) =>
+                  !lowConfidenceOnly ||
+                  (chapter.manualConfidence != null &&
+                    chapter.manualConfidence <= 2),
+              )
+              .map(
+                ({
+                  title,
+                  approvedDeadline,
+                  manualConfidence,
+                  firstPassCompletedOn,
+                }) => ({
+                  title,
+                  approvedDeadline,
+                  manualConfidence,
+                  firstPassCompletedOn,
+                }),
+              ),
+          };
+        },
+      ),
       inspect_schema: read(
         z.object({ table: selectSchema.shape.table.optional() }).strict(),
         'List available domain SQL tables. Supply a table to inspect fields, types, relationships and constraints. Authentication and worker internals are excluded.',
@@ -856,7 +883,7 @@ export class HagenTools {
             base: z.boolean().optional(),
           })
           .strict(),
-        'Get the current, base, or numbered historical plan snapshot including goals, milestones, schedules, dependency edges and capacity. For large results use query_database to page through rows.',
+        'Read a compact summary of the current, base, or numbered plan. Use list_plan_goals for goal resolution and get_calendar for scheduled days. For individual records use the relevant domain tool.',
         async ({ versionNumber, base }) => {
           const version = versionNumber
             ? (
@@ -869,7 +896,30 @@ export class HagenTools {
               ? await this.plans.findBasePlanVersion()
               : await this.plans.findCurrentPlanVersion();
           expect(version, 'Requested plan version was not found.');
-          return this.plans.loadPlanSnapshot(version);
+          const snapshot = await this.plans.loadPlanSnapshot(version);
+          const schedules = new Map(
+            snapshot.schedules.map((row) => [row.milestoneId, row.dueDate]),
+          );
+          return {
+            version: version.versionNumber,
+            goals: snapshot.goals.map(
+              ({ id, title, workspace, targetDate, isProtected }) => ({
+                id,
+                title,
+                workspace,
+                targetDate,
+                isProtected,
+                finish:
+                  snapshot.milestones
+                    .filter(
+                      (row) => row.goalId === id && row.status !== 'dropped',
+                    )
+                    .flatMap((row) => schedules.get(row.id) ?? [])
+                    .sort()
+                    .at(-1) ?? null,
+              }),
+            ),
+          };
         },
       ),
       get_schedule_proposal: read(
@@ -1385,9 +1435,9 @@ export class HagenTools {
           const snapshot = await this.plans.loadPlanSnapshot(head);
           const remaining =
             this.planning.getRemainingCapacityHalfUnitsMap(snapshot);
-          const days = snapshot.capacities.filter(
-            (row) => row.date >= from && row.date <= to,
-          );
+          const days = snapshot.capacities
+            .map((row) => ({ ...row, ...studyCapacity(row) }))
+            .filter((row) => row.date >= from && row.date <= to);
           return {
             studyDays: days
               .filter((r) => r.purpose === 'study')
@@ -1403,9 +1453,6 @@ export class HagenTools {
                 (r) => r.purpose === 'contingency' && !r.consumedAsContingency,
               )
               .reduce((sum, r) => sum + Number(r.capacityUnits), 0),
-            unavailableDates: days
-              .filter((r) => r.purpose === 'unavailable')
-              .map((r) => r.date),
           };
         },
       ),
@@ -1422,7 +1469,6 @@ export class HagenTools {
                       'study',
                       'contingency',
                       'protected_revision',
-                      'unavailable',
                     ]),
                   })
                   .strict(),
@@ -1494,7 +1540,6 @@ export class HagenTools {
         z
           .object({
             chapterId: uuid,
-            keepAvailability: z.boolean().optional(),
             openStudyDates: z
               .array(
                 z
@@ -1528,10 +1573,7 @@ export class HagenTools {
           })
           .strict(),
         'Move only the identified CE chapter. Resolve and inspect it with find_chapters and get_chapter. Use date for an exact approved deadline, finishBy for a latest acceptable completion, shiftDays for a signed calendar-day shift of the approved deadline, or earliest=true for advice. Only include openStudyDates when the user explicitly gives both dates to reopen and study time for each (0.5 for a half study day or 1 for a full study day). It previews reopening those dates with the reschedule. Approval is required for changes.',
-        async (
-          { chapterId, objective, propose, openStudyDates, keepAvailability },
-          ctx,
-        ) => {
+        async ({ chapterId, objective, propose, openStudyDates }, ctx) => {
           const chapter = await this.ce.getChapterDetail(chapterId);
           const milestoneIds = chapterStudyIds(chapter);
           expect(
@@ -1551,7 +1593,6 @@ export class HagenTools {
             undefined,
             undefined,
             openStudyDates,
-            keepAvailability,
           );
         },
       ),
@@ -1603,6 +1644,13 @@ export class HagenTools {
           .object({
             scope: bulkScopeSchema,
             finishBy: localDateSchema.optional(),
+            finishByMonth: z
+              .object({
+                month: z.number().int().min(1).max(12),
+                year: z.number().int().min(2000).max(2199).optional(),
+              })
+              .strict()
+              .optional(),
             shiftDays: z
               .number()
               .int()
@@ -1627,9 +1675,13 @@ export class HagenTools {
           .strict()
           .refine(
             (args) =>
-              [args.finishBy, args.shiftDays, args.deadline, args.swap].filter(
-                (value) => value !== undefined,
-              ).length <= 1,
+              [
+                args.finishBy,
+                args.finishByMonth,
+                args.shiftDays,
+                args.deadline,
+                args.swap,
+              ].filter((value) => value !== undefined).length <= 1,
           )
           .refine(
             (args) =>
@@ -1639,11 +1691,32 @@ export class HagenTools {
                 args.scope.ids[0] !== args.scope.ids[1] &&
                 !args.dueRange),
           ),
-        'Preview an explicit subject, workspace, or milestone selection. Choose one: finishBy (inclusive latest completion), shiftDays (signed calendar days, negative earlier), deadline (exact new date for selected milestones), or swap=true (two distinct explicit milestone IDs). dueRange optionally filters by existing approved due dates. With no objective, forecast the earliest finish. Exact shifts preserve the spacing of remaining allocated days and report conflicts. Use type=all only when explicitly authorized for every workspace. Changes require approval.',
+        'Preview an explicit goal, subject, workspace, or milestone selection. Use goal for a named phase. Use finishBy for an inclusive date or finishByMonth with month and the year if given; if omitted, the backend picks the next occurrence relative to today. Other options are shiftDays, exact deadline, or swap. dueRange filters current due dates. Use type=all only for all workspaces. Changes require approval.',
         async (
-          { scope, finishBy, shiftDays, deadline, swap, dueRange, propose },
+          {
+            scope,
+            finishBy,
+            finishByMonth,
+            shiftDays,
+            deadline,
+            swap,
+            dueRange,
+            propose,
+          },
           ctx,
         ) => {
+          if (finishByMonth) {
+            const { month } = finishByMonth;
+            const currentYear = Number(ctx.asOf.slice(0, 4));
+            const year =
+              finishByMonth.year ??
+              (month < Number(ctx.asOf.slice(5, 7))
+                ? currentYear + 1
+                : currentYear);
+            finishBy = new Date(Date.UTC(year, month, 0))
+              .toISOString()
+              .slice(0, 10);
+          }
           let ids = scope.type === 'milestones' ? scope.ids : [];
           if (scope.type === 'subject') {
             const chapters = await this.rows(
@@ -1772,6 +1845,114 @@ export class HagenTools {
         empty,
         'List placement practice sheets. Find problem codes by querying dsa_problems and use get_placement_progress for computed progress.',
         () => this.placement.listSheets(),
+      ),
+      schedule_placement_cadence: tool(
+        z
+          .object({
+            from: localDateSchema,
+            to: localDateSchema,
+            questionsPerDay: z.number().int().min(1).max(4),
+            sheetId: uuid.optional(),
+            propose: z.boolean(),
+          })
+          .strict(),
+        'Plan an exact number of next unsolved DSA questions each calendar day in the inclusive date range. Questions are counts, not capacity. Creates a proposal with the actual question per date, using half a study day per question, only when it fits without moving CE or other workspaces. Placement batches may be split and excess questions moved after the range. Approve separately.',
+        async ({ from, to, questionsPerDay, sheetId, propose }, ctx) => {
+          const range = diffDays(from, to);
+          expect(
+            from >= ctx.asOf &&
+              range >= 0 &&
+              range < 14 &&
+              (range + 1) * questionsPerDay <= 28,
+            'Choose up to 14 current or future days and at most 28 questions.',
+          );
+          const { sheets } = await this.placement.listSheets();
+          const candidates = sheets.filter((sheet) => !sheet.isFixture);
+          const sheet = sheetId
+            ? sheets.find((row) => row.id === sheetId)
+            : candidates.length === 1
+              ? candidates[0]
+              : sheets.length === 1
+                ? sheets[0]
+                : undefined;
+          expect(
+            sheet,
+            'Identify the placement sheet first using list_placement_sheets.',
+          );
+          const current = await this.plans.findCurrentPlanVersion();
+          expect(current, 'There is no active Current Plan.');
+          const snapshot = await this.plans.loadPlanSnapshot(current);
+          const { problems } = await this.placement.getSheet(sheet.id);
+          const attempts = problems.length
+            ? await this.rows(
+                dsaAttempts,
+                and(
+                  inArray(
+                    dsaAttempts.problemId,
+                    problems.map((row) => row.id),
+                  ),
+                  inArray(dsaAttempts.outcome, [
+                    'solved_independently',
+                    'solved_with_help',
+                  ]),
+                )!,
+              )
+            : [];
+          const solved = new Set(
+            attempts
+              .filter((row) => String(row.actualDate) <= ctx.asOf)
+              .map((row) => String(row.problemId)),
+          );
+          const result = planPlacementCadence(
+            this.planning.toSchedulerInput(snapshot),
+            sheet.id,
+            problems,
+            solved,
+            { from, to, today: ctx.asOf, perDay: questionsPerDay },
+          );
+          if (result.cadence) {
+            const milestoneIds = [
+              ...new Set(result.cadence.problems.map((row) => row.milestoneId)),
+            ];
+            const linked = await this.rows(
+              dsaProblems,
+              inArray(dsaProblems.milestoneId, milestoneIds),
+            );
+            expect(
+              linked.every((row) => row.sheetId === sheet.id),
+              'Some milestone batches are shared with another placement sheet. Review those links before changing the cadence.',
+            );
+          }
+          const label = `Schedule ${questionsPerDay} placement ${questionsPerDay === 1 ? 'question' : 'questions'} a day from ${from} to ${to}`;
+          const data = {
+            label,
+            feasible: Boolean(result.output),
+            conflicts: result.conflicts,
+            days: result.cadence?.days,
+          };
+          if (!propose || !result.output || !result.cadence) return { data };
+          return {
+            data,
+            proposal: {
+              basePlanVersionId: current.id,
+              factRevision: this.planning.computeFactRevision(snapshot),
+              options: [
+                {
+                  optionId: 'opt_apply_agent_plan',
+                  kind: 'apply_schedule',
+                  label,
+                  datesFreed: [],
+                  movedMilestones: [],
+                  protectedConflicts: [],
+                  bufferDaysConsumed: result.output.bufferDaysConsumed,
+                  remainingBufferDays: result.output.remainingBufferDays,
+                  placementCadence: result.cadence,
+                  schedulerOutput: result.output,
+                },
+              ],
+            },
+          };
+        },
       ),
       get_placement_progress: read(
         z.object({ sheetId: uuid }).strict(),

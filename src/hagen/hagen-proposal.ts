@@ -1,5 +1,6 @@
 import type { LocalDate } from '../planning/date-utils';
 import type { SchedulerOutput } from '../planning/scheduler';
+import type { PlacementCadence } from '../planning/placement-cadence';
 
 export interface HagenOptionSummary {
   optionId: string;
@@ -7,6 +8,7 @@ export interface HagenOptionSummary {
   kind: 'apply_schedule' | 'keep_current';
   datesFreed: LocalDate[];
   openedDates?: { date: LocalDate; capacityUnits: number }[];
+  placementCadence?: PlacementCadence;
   bufferDaysConsumed: number;
   remainingBufferDays: number;
   protectedConflicts: string[];

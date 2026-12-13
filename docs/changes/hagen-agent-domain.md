@@ -33,3 +33,7 @@ POSTGRES_DB=dockstation_hagen_test POSTGRES_TEST_DB=dockstation_hagen_test \
 ```
 
 By default this exercises real domain writes, approvals and retries using a scripted provider. To measure model decision accuracy separately, supply a Gemini key and set `HAGEN_BENCHMARK_LIVE=1` with the same synthetic database. Provider failure cases use the scripted mode. These are distinct measurements.
+
+To enforce the 80% live acceptance target, run `bash scripts/hagen-live-benchmark.sh` with those same disposable database settings and a configured model provider. The script reports passed and executed cases, excludes skips, and fails below 80% or when fewer than 20 cases ran. A scripted pass or a backup replay does not count toward this target.
+
+Placement cadence proposals show distinct unsolved questions per date. They reserve half a study day per question, may split placement batches, and shift excess placement work past the window if there is room. They preserve non-placement allocations. Approval rechecks problem membership and solved status before changing the calendar. A question that moved to a new milestone keeps its existing problem ID and attempt history.

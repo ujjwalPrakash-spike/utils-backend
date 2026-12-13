@@ -468,8 +468,8 @@ describe('Planning Engine and Calendar (e2e)', () => {
       .set('Cookie', authCookie)
       .send({
         date: '2026-12-12',
-        capacityUnits: 0,
-        purpose: 'unavailable',
+        capacityUnits: 0.5,
+        purpose: 'study',
       })
       .expect(200);
 
