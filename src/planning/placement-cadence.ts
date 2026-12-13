@@ -3,6 +3,11 @@ import { addDays, diffDays, toHalfUnits } from './date-utils';
 import type { SchedulerInput, SchedulerOutput } from './scheduler';
 
 type Problem = { id: string; title: string; milestoneId: string | null };
+type CapacityIncrease = {
+  date: string;
+  previousCapacityUnits: number;
+  capacityUnits: number;
+};
 export type PlacementCadence = {
   sheetId: string;
   problems: Array<{ id: string; milestoneId: string }>;
@@ -15,14 +20,53 @@ export type PlacementCadence = {
     date: string;
   }>;
   days: Array<{ date: string; questions: string[] }>;
+  capacityIncreases?: CapacityIncrease[];
 };
+
+const cadenceDateFormatter = new Intl.DateTimeFormat('en-IN', {
+  day: 'numeric',
+  month: 'long',
+  timeZone: 'UTC',
+});
+
+function formatCadenceDate(date: string) {
+  return cadenceDateFormatter.format(new Date(`${date}T00:00:00Z`));
+}
+
+export function describePlacementCadence(cadence: PlacementCadence) {
+  const increases = cadence.capacityIncreases ?? [];
+  const changes = increases.map((day) => {
+    const added = day.capacityUnits - day.previousCapacityUnits;
+    const time =
+      added === 0.5
+        ? 'half a study day'
+        : `${added} study ${added === 1 ? 'day' : 'days'}`;
+    return { date: formatCadenceDate(day.date), time };
+  });
+  const list = new Intl.ListFormat('en-IN');
+  const sameTime =
+    changes[0] && changes.every(({ time }) => time === changes[0].time);
+  const addedTime = sameTime
+    ? `${changes[0].time} on ${changes.length > 1 ? 'each of ' : ''}${list.format(changes.map(({ date }) => date))}`
+    : list.format(changes.map(({ date, time }) => `${time} on ${date}`));
+  const extraTime = addedTime
+    ? ` To keep your other commitments in place, the plan adds ${addedTime}.`
+    : '';
+  return `I’ve put together your daily placement plan.${extraTime} Review the questions and approve the plan to add them to your calendar.`;
+}
 
 export function planPlacementCadence(
   plan: SchedulerInput,
   sheetId: string,
   problems: Problem[],
   solved: Set<string>,
-  request: { today: string; from: string; to: string; perDay: number },
+  request: {
+    today: string;
+    from: string;
+    to: string;
+    perDay: number;
+    keepCapacity?: boolean;
+  },
 ) {
   const { today, from, to, perDay } = request;
   const days = Array.from({ length: diffDays(from, to) + 1 }, (_, index) =>
@@ -37,7 +81,7 @@ export function planPlacementCadence(
   });
   if (selected.length !== days.length * perDay)
     return failure(
-      `Only ${selected.length} unsolved questions remain. This cadence requires ${days.length * perDay}.`,
+      `You have ${selected.length} unsolved questions left on this sheet. This plan needs ${days.length * perDay}.`,
     );
   if (selected.some((problem) => !problem.milestoneId))
     return failure(
@@ -90,14 +134,44 @@ export function planPlacementCadence(
       )
       .map((day) => [day.date, toHalfUnits(day.capacityUnits)]),
   );
+  const booked = new Map<string, Set<string>>();
   for (const row of plan.milestones)
     if (!touched.has(row.id) && live(row))
       for (const [date, amount] of Object.entries(row.allocatedDays))
-        if (capacity.has(date))
-          capacity.set(
-            date,
-            Math.max(0, capacity.get(date)! - toHalfUnits(amount)),
-          );
+        if (capacity.has(date) && amount > 0) {
+          capacity.set(date, capacity.get(date)! - toHalfUnits(amount));
+          const titles = booked.get(date) ?? new Set<string>();
+          titles.add(row.title);
+          booked.set(date, titles);
+        }
+
+  const dayByDate = new Map(plan.capacities.map((day) => [day.date, day]));
+  const capacityIncreases: CapacityIncrease[] = [];
+  for (const date of days) {
+    const day = dayByDate.get(date);
+    const shortfall = perDay - (capacity.get(date) ?? 0);
+    if (shortfall <= 0) continue;
+    const capacityUnits = (day?.capacityUnits ?? 0) + shortfall / 2;
+    if (
+      day?.purpose !== 'study' ||
+      request.keepCapacity ||
+      capacityUnits > 99.5
+    ) {
+      const title = booked.get(date)?.values().next().value;
+      const dateLabel = formatCadenceDate(date);
+      return failure(
+        title
+          ? `There isn’t enough time on ${dateLabel} for placement practice alongside ${title}.`
+          : `There isn’t enough study time on ${dateLabel} for the requested placement practice.`,
+      );
+    }
+    capacityIncreases.push({
+      date,
+      previousCapacityUnits: day.capacityUnits,
+      capacityUnits,
+    });
+    capacity.set(date, perDay);
+  }
   const goalDates = new Map(
     plan.goals
       .filter((goal) => goal.isProtected)
@@ -105,10 +179,8 @@ export function planPlacementCadence(
   );
   const reserve = new Map<string, number>();
   const book = (date: string, units: number) => {
-    if ((capacity.get(date) ?? 0) < units) return false;
     capacity.set(date, capacity.get(date)! - units);
     reserve.set(date, (reserve.get(date) ?? 0) + units);
-    return true;
   };
   const selectedDates = new Map(
     selected.map((row, index) => [row.id, days[Math.floor(index / perDay)]]),
@@ -132,19 +204,21 @@ export function planPlacementCadence(
     if (!rest.length) reused = chosen.shift();
     if (reused) {
       due = selectedDates.get(reused.id)!;
-      if (due > protectedDate || !book(due, 1))
+      if (due > protectedDate)
         return failure(
-          `There is no half-day slot for ${reused.title} on ${due} without moving other commitments.`,
+          `${reused.title} would fall after the placement target on ${formatCadenceDate(protectedDate)}.`,
         );
+      book(due, 1);
       allocation = { [due]: 0.5 };
       effort = 0.5;
     }
     for (const problem of chosen) {
       const date = selectedDates.get(problem.id)!;
-      if (date > protectedDate || !book(date, 1))
+      if (date > protectedDate)
         return failure(
-          `There is no half-day slot for ${problem.title} on ${date} without moving other commitments.`,
+          `${problem.title} would fall after the placement target on ${formatCadenceDate(protectedDate)}.`,
         );
+      book(date, 1);
       additions.push({
         id: randomUUID(),
         goalId: row.goalId,
@@ -159,7 +233,7 @@ export function planPlacementCadence(
       let needed = toHalfUnits(effort);
       for (const date of datesAfter) {
         if (date > protectedDate) break;
-        const take = Math.min(needed, capacity.get(date) ?? 0);
+        const take = Math.min(needed, Math.max(0, capacity.get(date) ?? 0));
         if (!take) continue;
         book(date, take);
         allocation[date] = take / 2;
@@ -169,7 +243,7 @@ export function planPlacementCadence(
       }
       if (needed)
         return failure(
-          `There is not enough study time after ${to} for the remaining questions in ${row.title}.`,
+          `I couldn’t find enough time after ${formatCadenceDate(to)} for the other questions in ${row.title}.`,
         );
     }
     moves.set(row.id, {
@@ -208,13 +282,14 @@ export function planPlacementCadence(
       0,
     ),
     remainingBufferDays: buffers.reduce(
-      (sum, day) => sum + (capacity.get(day.date) ?? 0) / 2,
+      (sum, day) => sum + Math.max(0, capacity.get(day.date) ?? 0) / 2,
       0,
     ),
   };
   const cadence: PlacementCadence = {
     sheetId,
     additions,
+    ...(capacityIncreases.length > 0 && { capacityIncreases }),
     problems: problems
       .filter((row) => row.milestoneId && touched.has(row.milestoneId))
       .map((row) => ({ id: row.id, milestoneId: row.milestoneId! })),

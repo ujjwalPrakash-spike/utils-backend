@@ -1289,6 +1289,12 @@ export class PlanningService {
     const opened = new Map(
       params.openedDates?.map((day) => [day.date, day.capacityUnits]),
     );
+    const increased = new Map(
+      params.placementCadence?.capacityIncreases?.map((day) => [
+        day.date,
+        day.capacityUnits,
+      ]),
+    );
 
     await tx
       .update(planVersions)
@@ -1429,7 +1435,9 @@ export class PlanningService {
         return {
           planVersionId: newVersion.id,
           date: c.date,
-          capacityUnits: String(opened.get(c.date) ?? day.capacityUnits),
+          capacityUnits: String(
+            increased.get(c.date) ?? opened.get(c.date) ?? day.capacityUnits,
+          ),
           purpose: opened.has(c.date) ? 'study' : day.purpose,
           consumedAsContingency:
             c.consumedAsContingency || consumedContingencySet.has(c.date),

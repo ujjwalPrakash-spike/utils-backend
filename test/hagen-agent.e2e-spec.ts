@@ -1121,7 +1121,64 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
   });
 
   (live ? it.skip : it)(
-    'rejects an overbooked cadence and requires a fresh preview after progress changes',
+    'adds only the extra study time needed for placement and leaves booked work in place',
+    async () => {
+      const sheet = await seedCadence();
+      const before = await planning.getCurrentPlan();
+      const date = '2026-12-12';
+      const ready = await turns('Put one DSA question on December 12', [
+        use('schedule_placement_cadence', {
+          sheetId: sheet.id,
+          from: date,
+          to: date,
+          questionsPerDay: 1,
+          propose: true,
+        }),
+        finish('approval_required'),
+      ]);
+      const proposal = ready.proposals[0];
+      expect(proposal.options[0]).toMatchObject({
+        capacityIncreases: [
+          { date, previousCapacityUnits: 1, capacityUnits: 1.5 },
+        ],
+      });
+      expect(ready.run.validatedOutput?.summary).toMatch(
+        /half a study day on 12 December/,
+      );
+      expect(await planning.getCurrentPlan()).toEqual(before);
+      await hagen.approveProposal(proposal.id, {
+        optionId: 'opt_apply_agent_plan',
+        approvalReason: 'Approve daily placement and extra study time',
+        idempotencyKey: randomUUID(),
+      });
+      const after = await planning.getCurrentPlan();
+      const studyTime = (plan: typeof before) =>
+        plan.capacities.map(({ date, purpose, capacityUnits }) => ({
+          date,
+          purpose,
+          capacityUnits: Number(capacityUnits),
+        }));
+      expect(studyTime(after)).toEqual(
+        studyTime(before).map((day) =>
+          day.date === date ? { ...day, capacityUnits: 1.5 } : day,
+        ),
+      );
+      expect(after.milestones.find((row) => row.code === 'DBMS')).toEqual(
+        before.milestones.find((row) => row.code === 'DBMS'),
+      );
+      const calendar = await planning.getCalendar({
+        from: date,
+        to: date,
+        privacy: false,
+      });
+      expect(
+        calendar.days[0].placement.problems.map((row) => row.title),
+      ).toEqual(['Valid Anagram']);
+    },
+  );
+
+  (live ? it.skip : it)(
+    'respects fixed study time and requires a fresh preview after progress changes',
     async () => {
       const sheet = await seedCadence();
       const blocked = await turns('Put one DSA question on December 12', [
@@ -1130,13 +1187,14 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
           from: '2026-12-12',
           to: '2026-12-12',
           questionsPerDay: 1,
+          keepCapacity: true,
           propose: true,
         }),
         finish('blocked'),
       ]);
       expect(blocked.proposals).toHaveLength(0);
       expect(blocked.run.forecasts?.[0]?.conflicts[0]).toMatch(
-        /no half-day slot/,
+        /isn’t enough time on 12 December/,
       );
       const ready = await turns('Put one DSA question today and tomorrow', [
         use('schedule_placement_cadence', {

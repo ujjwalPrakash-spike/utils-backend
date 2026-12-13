@@ -1853,11 +1853,15 @@ export class HagenTools {
             to: localDateSchema,
             questionsPerDay: z.number().int().min(1).max(4),
             sheetId: uuid.optional(),
+            keepCapacity: z.boolean().optional(),
             propose: z.boolean(),
           })
           .strict(),
-        'Plan an exact number of next unsolved DSA questions each calendar day in the inclusive date range. Questions are counts, not capacity. Creates a proposal with the actual question per date, using half a study day per question, only when it fits without moving CE or other workspaces. Placement batches may be split and excess questions moved after the range. Approve separately.',
-        async ({ from, to, questionsPerDay, sheetId, propose }, ctx) => {
+        'Plan the exact number of next unsolved DSA questions per day for the inclusive date range. Each question uses half a study day. On busy study dates the preview includes the extra time needed to keep existing CE and other commitments in place. Set keepCapacity=true only when the user wants to keep their existing study time. The preview also lists the actual questions and any placement batches that need rebooking. Approval applies the plan and extra time together.',
+        async (
+          { from, to, questionsPerDay, sheetId, keepCapacity, propose },
+          ctx,
+        ) => {
           const range = diffDays(from, to);
           expect(
             from >= ctx.asOf &&
@@ -1908,7 +1912,13 @@ export class HagenTools {
             sheet.id,
             problems,
             solved,
-            { from, to, today: ctx.asOf, perDay: questionsPerDay },
+            {
+              from,
+              to,
+              today: ctx.asOf,
+              perDay: questionsPerDay,
+              keepCapacity,
+            },
           );
           if (result.cadence) {
             const milestoneIds = [
@@ -1929,6 +1939,7 @@ export class HagenTools {
             feasible: Boolean(result.output),
             conflicts: result.conflicts,
             days: result.cadence?.days,
+            capacityIncreases: result.cadence?.capacityIncreases,
           };
           if (!propose || !result.output || !result.cadence) return { data };
           return {

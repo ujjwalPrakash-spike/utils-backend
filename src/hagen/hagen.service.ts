@@ -30,6 +30,8 @@ import {
 import { PlanningRepository } from '../planning/planning.repository';
 import { PlanningService } from '../planning/planning.service';
 import { toHalfUnits } from '../planning/date-utils';
+import { describePlacementCadence } from '../planning/placement-cadence';
+import { studyCapacity } from '../planning/study-capacity';
 import {
   GEMINI_ADAPTER,
   GeminiAdapterError,
@@ -94,7 +96,13 @@ function visibleProposalOption(value: Record<string, unknown>) {
     ...visible
   } = value;
   const cadence = placementCadence as HagenOptionSummary['placementCadence'];
-  return cadence ? { ...visible, placementDays: cadence.days } : visible;
+  return cadence
+    ? {
+        ...visible,
+        placementDays: cadence.days,
+        capacityIncreases: cadence.capacityIncreases,
+      }
+    : visible;
 }
 
 @Injectable()
@@ -685,6 +693,30 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           );
         if (selected.placementCadence) {
           const cadence = selected.placementCadence;
+          const increases = cadence.capacityIncreases ?? [];
+          const capacities = new Map(
+            snapshot.capacities.map((day) => [day.date, studyCapacity(day)]),
+          );
+          if (
+            new Set(increases.map((day) => day.date)).size !==
+              increases.length ||
+            increases.some(({ date, previousCapacityUnits, capacityUnits }) => {
+              const day = capacities.get(date);
+              return (
+                day?.purpose !== 'study' ||
+                day.capacityUnits !== previousCapacityUnits ||
+                capacityUnits <= previousCapacityUnits ||
+                capacityUnits > 99.5 ||
+                !Number.isInteger(capacityUnits * 2) ||
+                !cadence.days.some((entry) => entry.date === date) ||
+                selected.datesFreed.includes(date) ||
+                selected.openedDates?.some((entry) => entry.date === date)
+              );
+            })
+          )
+            throw new ConflictException(
+              'The available study time changed. Preview the placement plan again.',
+            );
           const [sheet] = await tx
             .select({ id: dsaSheets.id })
             .from(dsaSheets)
@@ -855,6 +887,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
             datesFreed: selected.datesFreed,
             openedDates: selected.openedDates,
             placementDays: selected.placementCadence?.days,
+            capacityIncreases: selected.placementCadence?.capacityIncreases,
           },
           reason: input.approvalReason,
         });
@@ -886,6 +919,15 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
               row?.allocatedDays?.[addition.date] !== 0.5
             );
           }) ||
+          selected.placementCadence?.capacityIncreases?.some(
+            ({ date, capacityUnits }) =>
+              !plan.capacities.some(
+                (day) =>
+                  day.date === date &&
+                  day.purpose === 'study' &&
+                  Number(day.capacityUnits) === capacityUnits,
+              ),
+          ) ||
           selected.openedDates?.some(
             ({ date, capacityUnits }) =>
               !plan.capacities.some(
@@ -1414,17 +1456,30 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           ? schedulePreviewSchema.safeParse(chapterForecast.data).data
               ?.chapterBlockers
           : undefined;
+      const cadence = proposal?.options.find(
+        (option) => option.placementCadence,
+      )?.placementCadence;
+      const cadenceForecast = checkpoint.exchanges
+        .toReversed()
+        .find(({ call }) => call.name === 'schedule_placement_cadence')?.result;
+      const cadenceBlocker =
+        cadenceForecast &&
+        'data' in cadenceForecast &&
+        answer.outcome === 'blocked'
+          ? schedulePreviewSchema.safeParse(cadenceForecast.data).data
+              ?.conflicts[0]
+          : undefined;
+      const scheduleBlocker = blockedChapter?.join(' ') || cadenceBlocker;
+      const approvalMessage = cadence
+        ? describePlacementCadence(cadence)
+        : `Ready for approval: ${selection?.label ?? proposal?.options[0]?.label}.`;
       const summary =
-        !confirmed && blockedChapter?.length
-          ? blockedChapter.join(' ')
+        !confirmed && scheduleBlocker
+          ? scheduleBlocker
           : confirmed
             ? [
                 ...report,
-                ...(proposal || selection
-                  ? [
-                      `Ready for approval: ${selection?.label ?? proposal?.options[0]?.label}.`,
-                    ]
-                  : []),
+                ...(proposal || selection ? [approvalMessage] : []),
                 ...(answer.outcome === 'blocked' ||
                 answer.outcome === 'needs_clarification'
                   ? [answer.summary]
@@ -1445,7 +1500,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         explanation: {
           summary,
           outcome:
-            !confirmed && blockedChapter?.length
+            !confirmed && scheduleBlocker
               ? 'blocked'
               : confirmed ||
                   answer.outcome === 'answered' ||
@@ -1453,9 +1508,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
                 ? answer.outcome
                 : 'blocked',
           recommendation:
-            !confirmed && blockedChapter?.length
-              ? undefined
-              : answer.recommendation,
+            !confirmed && scheduleBlocker ? undefined : answer.recommendation,
           needsClarification: answer.outcome === 'needs_clarification',
           clarificationQuestion:
             answer.outcome === 'needs_clarification'
