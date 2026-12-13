@@ -18,6 +18,7 @@ import { HagenService } from '../src/hagen/hagen.service';
 import { PlacementService } from '../src/placement/placement.service';
 import { addDays } from '../src/planning/date-utils';
 import { PlanningService } from '../src/planning/planning.service';
+import { WeeklyReviewService } from '../src/weekly-review/weekly-review.service';
 import { assertTestDatabase, resolveTestDatabaseName } from './test-db.helper';
 
 const TEST_DB = resolveTestDatabaseName();
@@ -1068,6 +1069,61 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
       })
     ).sheet;
   }
+
+  (live ? it.skip : it)(
+    'reports the same usable buffer as Weekly Summary before and after approval',
+    async () => {
+      const sheet = await seedCadence();
+      const before = await planning.getCurrentPlan();
+      await db.db
+        .update(tables.dayCapacity)
+        .set({ purpose: 'contingency', consumedAsContingency: true })
+        .where(
+          and(
+            eq(tables.dayCapacity.planVersionId, before.version.id),
+            eq(tables.dayCapacity.date, '2026-12-15'),
+          ),
+        );
+      const weekly = module.get(WeeklyReviewService);
+      const briefing = await weekly.getWeeklyBriefing({ asOfDate: TODAY });
+      const result = await turns('Put one DSA question on December 14', [
+        use('schedule_placement_cadence', {
+          sheetId: sheet.id,
+          from: '2026-12-14',
+          to: '2026-12-14',
+          questionsPerDay: 1,
+          propose: true,
+        }),
+        finish('approval_required'),
+      ]);
+      const proposal = result.proposals[0];
+      expect(briefing.overall.usableSlackDays).toBe(1);
+      expect(proposal.options[0]).toMatchObject({
+        bufferDaysBefore: 1,
+        bufferDaysConsumed: 1,
+        remainingBufferDays: 0,
+      });
+      const approved = await hagen.approveProposal(proposal.id, {
+        optionId: 'opt_apply_agent_plan',
+        approvalReason: 'Approve placement using a contingency date',
+        idempotencyKey: randomUUID(),
+      });
+      expect(approved.proposal).toMatchObject({
+        status: 'applied',
+        options: [
+          {
+            placementDays: [
+              { date: '2026-12-14', questions: ['Valid Anagram'] },
+            ],
+          },
+        ],
+      });
+      expect(
+        (await weekly.getWeeklyBriefing({ asOfDate: TODAY })).overall
+          .usableSlackDays,
+      ).toBe(0);
+    },
+  );
 
   it.each([
     'Put one DSA question per day on December 7 and 8, please.',

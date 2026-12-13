@@ -10,6 +10,7 @@ export interface HagenOptionSummary {
   openedDates?: { date: LocalDate; capacityUnits: number }[];
   placementCadence?: PlacementCadence;
   bufferDaysConsumed: number;
+  bufferDaysBefore?: number;
   remainingBufferDays: number;
   protectedConflicts: string[];
   chapterSchedule?: {

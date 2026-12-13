@@ -1942,6 +1942,28 @@ export class HagenTools {
             capacityIncreases: result.cadence?.capacityIncreases,
           };
           if (!propose || !result.output || !result.cadence) return { data };
+          const before = new Map(
+            snapshot.schedules.map((row) => [row.milestoneId, row]),
+          );
+          const titles = new Map(
+            snapshot.milestones.map((row) => [row.id, row.title]),
+          );
+          const movedMilestones = result.output.milestones.flatMap((row) => {
+            const old = before.get(row.milestoneId);
+            return old &&
+              (row.startDate !== old.startDate || row.dueDate !== old.dueDate)
+              ? [
+                  {
+                    code: row.code,
+                    title: titles.get(row.milestoneId),
+                    fromStart: old.startDate,
+                    fromDue: old.dueDate,
+                    toStart: row.startDate,
+                    toDue: row.dueDate,
+                  },
+                ]
+              : [];
+          });
           return {
             data,
             proposal: {
@@ -1953,7 +1975,7 @@ export class HagenTools {
                   kind: 'apply_schedule',
                   label,
                   datesFreed: [],
-                  movedMilestones: [],
+                  movedMilestones,
                   protectedConflicts: [],
                   bufferDaysConsumed: result.output.bufferDaysConsumed,
                   remainingBufferDays: result.output.remainingBufferDays,

@@ -27,11 +27,15 @@ import {
   scheduleProposals,
   type HagenRunRecord,
 } from '../database/schema';
-import { PlanningRepository } from '../planning/planning.repository';
+import {
+  PlanningRepository,
+  type PlanSnapshotData,
+} from '../planning/planning.repository';
 import { PlanningService } from '../planning/planning.service';
 import { toHalfUnits } from '../planning/date-utils';
 import { describePlacementCadence } from '../planning/placement-cadence';
 import { studyCapacity } from '../planning/study-capacity';
+import { usableBufferDays } from '../planning/usable-buffer';
 import {
   GEMINI_ADAPTER,
   GeminiAdapterError,
@@ -104,6 +108,8 @@ function visibleProposalOption(value: Record<string, unknown>) {
       }
     : visible;
 }
+
+type StoredProposal = typeof hagenProposals.$inferSelect;
 
 @Injectable()
 export class HagenService implements OnModuleInit, OnModuleDestroy {
@@ -260,7 +266,10 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       .where(eq(hagenProposals.sourceRunId, run.id))
       .orderBy(desc(hagenProposals.createdAt));
 
-    return this.toConversationTurn(run, proposals);
+    return this.toConversationTurn(
+      run,
+      await this.withLegacyProposalBuffers(proposals),
+    );
   }
 
   async listConversations(offset: number) {
@@ -320,7 +329,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         .orderBy(desc(hagenProposals.createdAt)),
     ]);
     const proposalsByRun = new Map<string, typeof proposals>();
-    for (const proposal of proposals) {
+    for (const proposal of await this.withLegacyProposalBuffers(proposals)) {
       const own = proposalsByRun.get(proposal.sourceRunId) ?? [];
       own.push(proposal);
       proposalsByRun.set(proposal.sourceRunId, own);
@@ -475,10 +484,60 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
     if (!proposal) {
       throw new NotFoundException(`Hagen proposal "${proposalId}" not found.`);
     }
-    return {
-      ...proposal,
-      options: proposal.options.map(visibleProposalOption),
-    };
+    const [display] = await this.withLegacyProposalBuffers([proposal]);
+    return { ...display, options: display.options.map(visibleProposalOption) };
+  }
+
+  private async proposalBuffer(
+    options: Array<Record<string, unknown>>,
+    capacities: PlanSnapshotData['capacities'],
+    scheduleProposalId: string | null,
+    tx?: typeof this.database.db,
+  ) {
+    const today = this.clock.todayKolkata();
+    const before = usableBufferDays(capacities, today);
+    const revision = scheduleProposalId
+      ? await this.planningRepo.findProposalById(scheduleProposalId, tx)
+      : null;
+    return options.map((option) => {
+      const scheduler =
+        option.schedulerOutput as HagenOptionSummary['schedulerOutput'];
+      const dates =
+        scheduler?.consumedContingencyDates ??
+        (revision?.previewPayload.consumedContingencyDates as
+          string[] | undefined);
+      const after = usableBufferDays(capacities, today, new Set(dates));
+      return {
+        ...option,
+        bufferDaysBefore: before,
+        bufferDaysConsumed: before - after,
+        remainingBufferDays: after,
+      };
+    });
+  }
+
+  private async withLegacyProposalBuffers(proposals: StoredProposal[]) {
+    const needsBuffer = (proposal: StoredProposal) =>
+      proposal.status === 'pending' &&
+      proposal.options.some((option) => option.bufferDaysBefore == null);
+    if (!proposals.some(needsBuffer)) return proposals;
+    const head = await this.planningRepo.findCurrentPlanVersion();
+    if (!head) return proposals;
+    const { capacities } = await this.planningRepo.loadPlanSnapshot(head);
+    return Promise.all(
+      proposals.map(async (proposal) =>
+        needsBuffer(proposal) && proposal.basePlanVersionId === head.id
+          ? {
+              ...proposal,
+              options: await this.proposalBuffer(
+                proposal.options,
+                capacities,
+                proposal.scheduleProposalId,
+              ),
+            }
+          : proposal,
+      ),
+    );
   }
 
   async approveProposal(proposalId: string, input: ApproveHagenProposalInput) {
@@ -975,7 +1034,13 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       throw new ConflictException(
         'Plan facts changed. Ask Hagen to prepare a fresh schedule.',
       );
-    return result;
+    return {
+      ...result,
+      proposal: {
+        ...result.proposal,
+        options: result.proposal.options.map(visibleProposalOption),
+      },
+    };
   }
 
   /**
@@ -1499,6 +1564,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         options,
         explanation: {
           summary,
+          verifiedSummary: report.length ? report.join(' ') : undefined,
           outcome:
             !confirmed && scheduleBlocker
               ? 'blocked'
@@ -1736,6 +1802,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         return;
       }
 
+      let options = result.options as Array<Record<string, unknown>>;
       // Fact-check before publishing a delayed proposal
       if (
         result.basePlanVersionId &&
@@ -1775,6 +1842,14 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
             .where(eq(hagenRuns.id, runId));
           return;
         }
+        if (options.length) {
+          options = await this.proposalBuffer(
+            options,
+            snap.capacities,
+            result.scheduleProposalId,
+            tx,
+          );
+        }
       }
 
       if (
@@ -1787,7 +1862,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           basePlanVersionId: result.basePlanVersionId,
           factRevision: result.factRevision ?? '',
           scheduleProposalId: result.scheduleProposalId,
-          options: result.options as Array<Record<string, unknown>>,
+          options,
           status: 'pending',
         });
       }

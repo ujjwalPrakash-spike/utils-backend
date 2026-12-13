@@ -16,10 +16,10 @@ import {
   addDays,
   compareDates,
   diffDays,
-  fromHalfUnits,
   parseLocalDate,
 } from '../planning/date-utils';
 import { PlanningRepository } from '../planning/planning.repository';
+import { usableBufferDays } from '../planning/usable-buffer';
 
 @Injectable()
 export class WeeklyReviewService {
@@ -216,20 +216,14 @@ export class WeeklyReviewService {
     };
 
     // 5. Overall summary: usable slack, carry-over, completedLate vs stillOpen vs deliberatelyPostponed
-    const contingencyDates =
-      snapshot?.capacities.filter(
-        (c) =>
-          c.purpose === 'contingency' &&
-          !c.consumedAsContingency &&
-          compareDates(c.date, asOfDate) >= 0,
-      ) ?? [];
-    const usableSlackDays = fromHalfUnits(
-      contingencyDates.reduce(
-        (sum, c) => sum + Math.round(Number(c.capacityUnits) * 2),
-        0,
-      ),
+    const usableSlackDays = usableBufferDays(
+      snapshot?.capacities ?? [],
+      asOfDate,
     );
 
+    const workspaceByGoal = new Map(
+      snapshot?.goals.map((goal) => [goal.id, goal.workspace]),
+    );
     const stillOpenOverdue = (snapshot?.milestones ?? [])
       .filter((m) => {
         if (m.status === 'completed' || m.status === 'dropped') return false;
@@ -246,6 +240,7 @@ export class WeeklyReviewService {
         code: m.code,
         title: m.title,
         dueDate: schedByMilestoneId.get(m.id)?.dueDate ?? null,
+        workspace: workspaceByGoal.get(m.goalId) ?? null,
       }));
 
     const completedLate = (snapshot?.milestones ?? [])
@@ -271,7 +266,16 @@ export class WeeklyReviewService {
     );
     let nextDecision = 'On track — no urgent schedule decision.';
     if (stillOpenOverdue.length > 0) {
-      nextDecision = `Resolve ${stillOpenOverdue.length} overdue milestone(s) starting with ${stillOpenOverdue[0].title || stillOpenOverdue[0].code}.`;
+      const first = stillOpenOverdue[0];
+      const workspace =
+        first.workspace === 'ce'
+          ? 'CE'
+          : first.workspace === 'placement'
+            ? 'DSA'
+            : first.workspace === 'social'
+              ? 'Social'
+              : 'Schedule';
+      nextDecision = `${workspace} overdue: ${first.title || first.code}. ${stillOpenOverdue.length} overdue in total.`;
     } else if (pendingRevision) {
       nextDecision = `Review and approve pending revision for ${pendingRevision.title || pendingRevision.code}.`;
     } else if (placementSection.verdict === 'behind_pace') {
