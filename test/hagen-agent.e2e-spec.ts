@@ -651,7 +651,16 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
         status: 'approved',
         policyBasis: 'Fixture',
       });
-      const result = await turns(
+      await db.db
+        .update(tables.dayCapacity)
+        .set({ capacityUnits: '0', purpose: 'unavailable' })
+        .where(
+          and(
+            eq(tables.dayCapacity.planVersionId, before.version.id),
+            sql`${tables.dayCapacity.date} between ${TODAY} and ${'2026-12-19'}`,
+          ),
+        );
+      const blocked = await turns(
         'shift my deadline for engineering mechanics to 19th dec 2026',
         [
           find(),
@@ -659,6 +668,29 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
           use('reschedule_chapter', {
             chapterId: chapter.id,
             objective: { date: '2026-12-19' },
+            propose: true,
+          }),
+          finish('answered', 'It cannot be moved before March.'),
+        ],
+      );
+      expect(blocked.proposals).toHaveLength(0);
+      expect(blocked.run.validatedOutput?.summary).toContain(
+        'There is zero study capacity',
+      );
+      expect(blocked.run.validatedOutput?.summary).not.toContain('March');
+      const openStudyDates = [14, 15, 16, 17, 18, 19].map((day) => ({
+        date: `2026-12-${day}`,
+        capacityUnits: 1,
+      }));
+      const result = await turns(
+        'Reopen 14 to 19 December at one study day each and move Engineering Mechanics to 19 December',
+        [
+          find(),
+          detail(),
+          use('reschedule_chapter', {
+            chapterId: chapter.id,
+            objective: { date: '2026-12-19' },
+            openStudyDates,
             propose: true,
           }),
           finish('approval_required'),
@@ -669,6 +701,9 @@ describe(`Hagen tool agent fixture benchmark (${live ? 'live provider' : 'script
           .map((move) => move.code)
           .sort(),
       ).toEqual(['ENG-1', 'ENG-PRACTICE', 'ENG-REVISION']);
+      expect(result.proposals[0]?.options[0]?.openedDates).toEqual(
+        openStudyDates,
+      );
       expect((await ce.getChapterDetail(chapter.id)).approvedDeadline).toBe(
         '2026-12-23',
       );

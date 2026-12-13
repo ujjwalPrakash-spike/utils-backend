@@ -6,6 +6,7 @@ export interface HagenOptionSummary {
   label: string;
   kind: 'apply_schedule' | 'keep_current';
   datesFreed: LocalDate[];
+  openedDates?: { date: LocalDate; capacityUnits: number }[];
   bufferDaysConsumed: number;
   remainingBufferDays: number;
   protectedConflicts: string[];

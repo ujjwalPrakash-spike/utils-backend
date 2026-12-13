@@ -1289,11 +1289,15 @@ export class PlanningService {
         allocatedDays: Record<string, number>;
       }>;
       freedDates?: string[];
+      openedDates?: { date: string; capacityUnits: number }[];
     },
   ): Promise<PlanVersionRecord> {
     const { currentHead, snapshot, output, approvalReason } = params;
     const additions = params.additions ?? [];
     const freedSet = new Set(params.freedDates ?? []);
+    const opened = new Map(
+      params.openedDates?.map((day) => [day.date, day.capacityUnits]),
+    );
 
     await tx
       .update(planVersions)
@@ -1407,8 +1411,16 @@ export class PlanningService {
       snapshot.capacities.map((c) => ({
         planVersionId: newVersion.id,
         date: c.date,
-        capacityUnits: freedSet.has(c.date) ? '0' : c.capacityUnits,
-        purpose: freedSet.has(c.date) ? 'unavailable' : c.purpose,
+        capacityUnits: opened.has(c.date)
+          ? String(opened.get(c.date))
+          : freedSet.has(c.date)
+            ? '0'
+            : c.capacityUnits,
+        purpose: opened.has(c.date)
+          ? 'study'
+          : freedSet.has(c.date)
+            ? 'unavailable'
+            : c.purpose,
         consumedAsContingency:
           c.consumedAsContingency || consumedContingencySet.has(c.date),
       })),

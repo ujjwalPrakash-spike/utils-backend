@@ -58,6 +58,7 @@ const schedulePreviewSchema = z.object({
   remainingBufferDays: z.number().nullable().optional(),
   bufferDaysConsumed: z.number().optional(),
   feasible: z.boolean().optional(),
+  chapterBlockers: z.array(z.string()).optional(),
   conflicts: z.array(z.string()).default([]),
   movedMilestones: z
     .array(
@@ -609,6 +610,9 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
 
       const datesElapsed =
         selected.datesFreed.some((date) => date < this.clock.todayKolkata()) ||
+        selected.openedDates?.some(
+          ({ date }) => date < this.clock.todayKolkata(),
+        ) ||
         selected.schedulerOutput?.milestones.some((milestone) => {
           const old = snapshot?.schedules.find(
             (schedule) => schedule.milestoneId === milestone.milestoneId,
@@ -662,6 +666,22 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         if (!output?.ok)
           throw new BadRequestException(
             'This option has no validated schedule.',
+          );
+        if (
+          selected.openedDates?.some(
+            ({ date, capacityUnits }) =>
+              (capacityUnits !== 0.5 && capacityUnits !== 1) ||
+              selected.datesFreed.includes(date) ||
+              !snapshot.capacities.some(
+                (day) =>
+                  day.date === date &&
+                  day.purpose === 'unavailable' &&
+                  Number(day.capacityUnits) === 0,
+              ),
+          )
+        )
+          throw new ConflictException(
+            'The requested study dates can no longer be reopened.',
           );
         if (selected.chapterScope) {
           const { chapterScope: scope, chapterSchedule: objective } = selected;
@@ -755,6 +775,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
             output,
             approvalReason: input.approvalReason,
             freedDates: selected.datesFreed,
+            openedDates: selected.openedDates,
           },
         );
         await this.planningRepo.appendChangeEvent(tx, {
@@ -766,6 +787,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           afterPayload: {
             versionNumber: newVersion.versionNumber,
             datesFreed: selected.datesFreed,
+            openedDates: selected.openedDates,
           },
           reason: input.approvalReason,
         });
@@ -790,6 +812,15 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         );
         if (
           !verified ||
+          selected.openedDates?.some(
+            ({ date, capacityUnits }) =>
+              !plan.capacities.some(
+                (day) =>
+                  day.date === date &&
+                  day.purpose === 'study' &&
+                  Number(day.capacityUnits) === capacityUnits,
+              ),
+          ) ||
           !selected.datesFreed.every(
             (date) =>
               !plan.capacities.some(
@@ -1287,25 +1318,36 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         'error' in entry.result ? [entry.result.error] : [],
       );
       const report = this.executionSummary(checkpoint);
-      const summary = confirmed
-        ? [
-            ...report,
-            ...(proposal || selection
-              ? [
-                  `Ready for approval: ${selection?.label ?? proposal?.options[0]?.label}.`,
-                ]
-              : []),
-            ...(answer.outcome === 'blocked' ||
-            answer.outcome === 'needs_clarification'
-              ? [answer.summary]
-              : failures.length && !report.length && !proposal && !selection
-                ? [failures.at(-1)!]
-                : []),
-          ].join(' ')
-        : answer.outcome === 'completed' ||
-            answer.outcome === 'approval_required'
-          ? `No requested change was verified. ${failures.at(-1) ?? 'Hagen did not produce an execution receipt or schedule proposal.'}`
-          : answer.summary;
+      const chapterForecast = checkpoint.exchanges
+        .toReversed()
+        .find(({ call }) => call.name === 'reschedule_chapter')?.result;
+      const blockedChapter =
+        chapterForecast && 'data' in chapterForecast
+          ? schedulePreviewSchema.safeParse(chapterForecast.data).data
+              ?.chapterBlockers
+          : undefined;
+      const summary =
+        !confirmed && blockedChapter?.length
+          ? blockedChapter.join(' ')
+          : confirmed
+            ? [
+                ...report,
+                ...(proposal || selection
+                  ? [
+                      `Ready for approval: ${selection?.label ?? proposal?.options[0]?.label}.`,
+                    ]
+                  : []),
+                ...(answer.outcome === 'blocked' ||
+                answer.outcome === 'needs_clarification'
+                  ? [answer.summary]
+                  : failures.length && !report.length && !proposal && !selection
+                    ? [failures.at(-1)!]
+                    : []),
+              ].join(' ')
+            : answer.outcome === 'completed' ||
+                answer.outcome === 'approval_required'
+              ? `No requested change was verified. ${failures.at(-1) ?? 'Hagen did not produce an execution receipt or schedule proposal.'}`
+              : answer.summary;
       const options = proposal?.options ?? [];
       await this.publishWithFence(run.id, run.leaseToken, {
         basePlanVersionId: proposal?.basePlanVersionId ?? null,
@@ -1315,12 +1357,17 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         explanation: {
           summary,
           outcome:
-            confirmed ||
-            answer.outcome === 'answered' ||
-            answer.outcome === 'needs_clarification'
-              ? answer.outcome
-              : 'blocked',
-          recommendation: answer.recommendation,
+            !confirmed && blockedChapter?.length
+              ? 'blocked'
+              : confirmed ||
+                  answer.outcome === 'answered' ||
+                  answer.outcome === 'needs_clarification'
+                ? answer.outcome
+                : 'blocked',
+          recommendation:
+            !confirmed && blockedChapter?.length
+              ? undefined
+              : answer.recommendation,
           needsClarification: answer.outcome === 'needs_clarification',
           clarificationQuestion:
             answer.outcome === 'needs_clarification'

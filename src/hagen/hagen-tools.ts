@@ -26,6 +26,10 @@ import * as placementSchemas from '../placement/placement.schemas';
 import { PlacementService } from '../placement/placement.service';
 import { addDays, diffDays } from '../planning/date-utils';
 import {
+  chapterDeadlineBlockers,
+  chapterScheduleMembers,
+} from '../planning/chapter-schedule';
+import {
   chapterDeadlineAnchor,
   simulatePlanChange,
   type PlanChange,
@@ -291,11 +295,40 @@ export class HagenTools {
     scopeLabel?: string,
     bulkScope?: z.output<typeof bulkScopeSchema>,
     dueRange?: { from?: string; to?: string },
+    openedDates?: NonNullable<HagenOptionSummary['openedDates']>,
   ) {
     const current = await this.plans.findCurrentPlanVersion();
     expect(current, 'There is no active Current Plan.');
     const snapshot = await this.plans.loadPlanSnapshot(current);
     const input = this.planning.toSchedulerInput(snapshot);
+    if (openedDates?.length) {
+      expect(
+        change.type === 'chapter_deadline',
+        'Reopening dates here requires a chapter reschedule.',
+      );
+      const openings = new Map(
+        openedDates.map((day) => [day.date, day.capacityUnits]),
+      );
+      expect(
+        openings.size === openedDates.length &&
+          openedDates.every(
+            ({ date }) =>
+              date >= asOf &&
+              input.capacities.some(
+                (day) =>
+                  day.date === date &&
+                  day.capacityUnits === 0 &&
+                  day.purpose === 'unavailable',
+              ),
+          ),
+        'Choose distinct current or future dates already marked unavailable with zero capacity.',
+      );
+      input.capacities = input.capacities.map((day) =>
+        openings.has(day.date)
+          ? { ...day, purpose: 'study', capacityUnits: openings.get(day.date)! }
+          : day,
+      );
+    }
     expect(
       input.milestones.length <= 2000 && input.capacities.length <= 2500,
       'The active plan exceeds the simulation limit.',
@@ -304,6 +337,8 @@ export class HagenTools {
       change.goalIds = snapshot.goals
         .filter((goal) => goal.workspace === 'ce')
         .map((goal) => goal.id);
+    if (change.type === 'chapter_deadline')
+      change.milestoneIds = chapterScheduleMembers(input, change.milestoneIds);
     if (
       (change.type === 'bulk_deadline' || change.type === 'date_shift') &&
       bulkScope?.type === 'workspace'
@@ -623,6 +658,12 @@ export class HagenTools {
         change.type !== 'bulk_deadline') ||
         targetMet === true),
     );
+    const chapterBlockers =
+      change.type === 'chapter_deadline' &&
+      best.target &&
+      (targetMet === false || best.conflicts.length)
+        ? chapterDeadlineBlockers(input, change.milestoneIds, asOf, best.target)
+        : [];
     const data = {
       currentVersion: current.versionNumber,
       label,
@@ -645,20 +686,24 @@ export class HagenTools {
           : best.finish,
       daysGained: best.daysGained,
       targetMet,
+      ...(chapterBlockers.length && { chapterBlockers }),
+      ...(openedDates?.length && { openedDates }),
       datesFreed,
       movedMilestones,
       conflicts:
         change.type === 'chapter_deadline' && targetMet === false && output
-          ? [
-              `The chapter cannot finish on ${best.target} with the available study days and fixed surrounding work. A feasible finish is ${best.finish}.`,
-            ]
+          ? chapterBlockers.length
+            ? chapterBlockers
+            : [
+                `The selected work finishes on ${best.finish} in this forecast, with other chapters and commitments left in place.`,
+              ]
           : change.type === 'bulk_deadline' &&
               targetMet === false &&
               best.finish
             ? [
                 `The selected work cannot finish by ${best.target} within the available study days. The earliest finish found was ${best.finish}.`,
               ]
-            : best.conflicts,
+            : [...chapterBlockers, ...best.conflicts],
       bufferDaysConsumed: output?.bufferDaysConsumed ?? 0,
       remainingBufferDays: output?.remainingBufferDays ?? null,
       approvalRequired: canPropose,
@@ -701,6 +746,7 @@ export class HagenTools {
                 remainingBufferDays: output.remainingBufferDays,
                 protectedConflicts: [],
                 movedMilestones,
+                ...(openedDates?.length && { openedDates }),
                 ...(chapterSchedule && { chapterSchedule }),
                 ...(change.type === 'bulk_deadline' &&
                   change.finishBy && {
@@ -1392,6 +1438,20 @@ export class HagenTools {
         z
           .object({
             chapterId: uuid,
+            openStudyDates: z
+              .array(
+                z
+                  .object({
+                    date: localDateSchema,
+                    capacityUnits: halfDayUnitsSchema.refine(
+                      (units) => units > 0 && units <= 1,
+                    ),
+                  })
+                  .strict(),
+              )
+              .min(1)
+              .max(14)
+              .optional(),
             objective: z.union([
               z.object({ date: localDateSchema }).strict(),
               z.object({ finishBy: localDateSchema }).strict(),
@@ -1410,8 +1470,8 @@ export class HagenTools {
             propose: z.boolean(),
           })
           .strict(),
-        'Move only the identified CE chapter. Resolve and inspect it with find_chapters and get_chapter. Use date for an exact approved deadline, finishBy for a latest acceptable completion, shiftDays for a signed calendar-day shift of the approved deadline, or earliest=true for advice. Approval is required for changes.',
-        async ({ chapterId, objective, propose }, ctx) => {
+        'Move only the identified CE chapter. Resolve and inspect it with find_chapters and get_chapter. Use date for an exact approved deadline, finishBy for a latest acceptable completion, shiftDays for a signed calendar-day shift of the approved deadline, or earliest=true for advice. Only include openStudyDates when the user explicitly gives both dates to reopen and study time for each (0.5 for a half study day or 1 for a full study day). It previews reopening those dates with the reschedule. Approval is required for changes.',
+        async ({ chapterId, objective, propose, openStudyDates }, ctx) => {
           const chapter = await this.ce.getChapterDetail(chapterId);
           const milestoneIds = chapterStudyIds(chapter);
           expect(
@@ -1428,6 +1488,9 @@ export class HagenTools {
             ctx.asOf,
             propose,
             chapter.title,
+            undefined,
+            undefined,
+            openStudyDates,
           );
         },
       ),
