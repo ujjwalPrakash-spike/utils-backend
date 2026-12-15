@@ -1,4 +1,10 @@
 import {
+  canonicalSolveDates,
+  curriculum,
+  curriculumRank,
+  problemKey,
+} from '../placement/placement-curriculum';
+import {
   BadRequestException,
   ConflictException,
   Injectable,
@@ -14,6 +20,7 @@ import {
   dayCapacity,
   dsaAttempts,
   dsaProblems,
+  dsaSheets,
   type DayCapacityRecord,
   goals,
   milestoneDependencies,
@@ -1112,8 +1119,12 @@ export class PlanningService {
             id: dsaProblems.id,
             title: dsaProblems.title,
             milestoneId: dsaProblems.milestoneId,
+            sourceUrl: dsaProblems.sourceUrl,
+            position: dsaProblems.position,
+            sheetCode: dsaSheets.code,
           })
           .from(dsaProblems)
+          .innerJoin(dsaSheets, eq(dsaSheets.id, dsaProblems.sheetId))
           .where(
             inArray(
               dsaProblems.milestoneId,
@@ -1149,6 +1160,20 @@ export class PlanningService {
       : [];
     const solved = new Set(solves.map((entry) => entry.id));
 
+    if (
+      placementProblems.some(
+        (problem) => curriculumRank(problem.sheetCode) < curriculum.length,
+      )
+    ) {
+      const canonical = await canonicalSolveDates(this.repo.db, today);
+      for (const problem of placementProblems)
+        if (
+          curriculumRank(problem.sheetCode) < curriculum.length &&
+          canonical.has(problemKey(problem.sourceUrl))
+        )
+          solved.add(problem.id);
+    }
+
     const days = capacities.map((cap) => {
       const items: Array<{
         milestoneId: string;
@@ -1183,7 +1208,11 @@ export class PlanningService {
       );
       const uniqueProblems = [
         ...new Map(placement.map((problem) => [problem.id, problem])).values(),
-      ];
+      ].sort(
+        (a, b) =>
+          curriculumRank(a.sheetCode) - curriculumRank(b.sheetCode) ||
+          a.position - b.position,
+      );
       return {
         date: cap.date,
         purpose: normalized.purpose,

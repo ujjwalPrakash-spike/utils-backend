@@ -23,6 +23,13 @@ import {
   socialPlans,
 } from '../database/schema';
 import * as placementSchemas from '../placement/placement.schemas';
+import {
+  canonicalSolveDates,
+  curriculum,
+  curriculumRank,
+  problemKey,
+  uniqueQuestions,
+} from '../placement/placement-curriculum';
 import { PlacementService } from '../placement/placement.service';
 import { addDays, diffDays } from '../planning/date-utils';
 import {
@@ -1844,7 +1851,7 @@ export class HagenTools {
       list_placement_sheets: read(
         empty,
         'List placement practice sheets. Find problem codes by querying dsa_problems and use get_placement_progress for computed progress.',
-        () => this.placement.listSheets(),
+        (_args, ctx) => this.placement.listSheets(ctx.asOf),
       ),
       schedule_placement_cadence: tool(
         z
@@ -1870,15 +1877,25 @@ export class HagenTools {
               (range + 1) * questionsPerDay <= 28,
             'Choose up to 14 current or future days and at most 28 questions.',
           );
-          const { sheets } = await this.placement.listSheets();
+          const { sheets, activeSheetId, orderedSheetIds, curriculumComplete } =
+            await this.placement.listSheets(ctx.asOf);
           const candidates = sheets.filter((sheet) => !sheet.isFixture);
-          const sheet = sheetId
-            ? sheets.find((row) => row.id === sheetId)
-            : candidates.length === 1
-              ? candidates[0]
-              : sheets.length === 1
-                ? sheets[0]
-                : undefined;
+          expect(
+            !curriculumComplete,
+            'All three placement sheets are complete.',
+          );
+          expect(
+            !orderedSheetIds.length || !sheetId || sheetId === activeSheetId,
+            'Finish the active sheet first. The placement queue follows Pattern Wise, Last Minute 100, then SBC.',
+          );
+          const sheet =
+            sheetId || activeSheetId
+              ? sheets.find((row) => row.id === (sheetId ?? activeSheetId))
+              : candidates.length === 1
+                ? candidates[0]
+                : sheets.length === 1
+                  ? sheets[0]
+                  : undefined;
           expect(
             sheet,
             'Identify the placement sheet first using list_placement_sheets.',
@@ -1886,27 +1903,41 @@ export class HagenTools {
           const current = await this.plans.findCurrentPlanVersion();
           expect(current, 'There is no active Current Plan.');
           const snapshot = await this.plans.loadPlanSnapshot(current);
-          const { problems } = await this.placement.getSheet(sheet.id);
-          const attempts = problems.length
-            ? await this.rows(
-                dsaAttempts,
-                and(
-                  inArray(
-                    dsaAttempts.problemId,
-                    problems.map((row) => row.id),
-                  ),
-                  inArray(dsaAttempts.outcome, [
-                    'solved_independently',
-                    'solved_with_help',
-                  ]),
-                )!,
-              )
-            : [];
+          const detail = await this.placement.getSheet(sheet.id);
+          const ordered = curriculumRank(sheet.code) < curriculum.length;
+          const problems = ordered
+            ? uniqueQuestions(detail.problems)
+            : detail.problems;
+          const attempts =
+            !ordered && problems.length
+              ? await this.rows(
+                  dsaAttempts,
+                  and(
+                    inArray(
+                      dsaAttempts.problemId,
+                      problems.map((row) => row.id),
+                    ),
+                    inArray(dsaAttempts.outcome, [
+                      'solved_independently',
+                      'solved_with_help',
+                    ]),
+                  )!,
+                )
+              : [];
           const solved = new Set(
             attempts
               .filter((row) => String(row.actualDate) <= ctx.asOf)
               .map((row) => String(row.problemId)),
           );
+          if (ordered) {
+            const completed = await canonicalSolveDates(
+              this.database.db,
+              ctx.asOf,
+            );
+            for (const problem of problems)
+              if (completed.has(problemKey(problem.sourceUrl)))
+                solved.add(problem.id);
+          }
           const result = planPlacementCadence(
             this.planning.toSchedulerInput(snapshot),
             sheet.id,
@@ -1920,6 +1951,40 @@ export class HagenTools {
               keepCapacity,
             },
           );
+          if (ordered && result.output && result.cadence) {
+            const dueDates = new Map(
+              result.output.milestones.map((row) => [
+                row.milestoneId,
+                row.dueDate,
+              ]),
+            );
+            const addedDates = new Map(
+              result.cadence.additions.map((row) => [row.problemId, row.date]),
+            );
+            const remainingDates = problems
+              .filter((problem) => !solved.has(problem.id))
+              .map(
+                (problem) =>
+                  addedDates.get(problem.id) ??
+                  dueDates.get(problem.milestoneId ?? ''),
+              );
+            if (
+              remainingDates.some(
+                (date, index) =>
+                  !!date &&
+                  !!remainingDates[index - 1] &&
+                  date < remainingDates[index - 1]!,
+              )
+            )
+              return {
+                data: {
+                  feasible: false,
+                  conflicts: [
+                    'That cadence would put later questions ahead of earlier ones. Try a date range that leaves enough room for the remaining questions in sheet order.',
+                  ],
+                },
+              };
+          }
           if (result.cadence) {
             const milestoneIds = [
               ...new Set(result.cadence.problems.map((row) => row.milestoneId)),

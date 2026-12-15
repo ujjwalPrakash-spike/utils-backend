@@ -26,6 +26,13 @@ import {
   todayInKolkata,
 } from '../planning/date-utils';
 import { PlanningRepository } from '../planning/planning.repository';
+import {
+  canonicalSolveDates,
+  curriculum,
+  curriculumRank,
+  problemKey,
+  uniqueQuestions,
+} from './placement-curriculum';
 import type {
   CorrectDsaAttemptInput,
   CreateSheetInput,
@@ -166,12 +173,44 @@ export class PlacementService {
     });
   }
 
-  async listSheets() {
+  async listSheets(asOf = todayInKolkata()) {
     const sheets = await this.database.db
       .select()
       .from(dsaSheets)
       .orderBy(desc(dsaSheets.createdAt), asc(dsaSheets.code));
-    return { sheets };
+    const ordered = sheets.toSorted(
+      (a, b) => curriculumRank(a.code) - curriculumRank(b.code),
+    );
+    const stages = ordered.filter(
+      (sheet) => curriculumRank(sheet.code) < curriculum.length,
+    );
+    if (!stages.length)
+      return { sheets: ordered, activeSheetId: null, orderedSheetIds: [] };
+    const [problems, solved] = await Promise.all([
+      this.database.db
+        .select()
+        .from(dsaProblems)
+        .where(
+          inArray(
+            dsaProblems.sheetId,
+            stages.map((sheet) => sheet.id),
+          ),
+        ),
+      canonicalSolveDates(this.database.db, asOf),
+    ]);
+    const active = stages.find((sheet) =>
+      problems.some(
+        (problem) =>
+          problem.sheetId === sheet.id &&
+          !solved.has(problemKey(problem.sourceUrl)),
+      ),
+    );
+    return {
+      sheets: ordered,
+      activeSheetId: active?.id ?? stages.at(-1)!.id,
+      orderedSheetIds: stages.map((sheet) => sheet.id),
+      curriculumComplete: !active,
+    };
   }
 
   async getSheet(sheetId: string) {
@@ -201,7 +240,20 @@ export class PlacementService {
             .limit(50)
         : [];
 
-    return { sheet, problems, attempts };
+    const solves =
+      curriculumRank(sheet.code) < curriculum.length
+        ? await canonicalSolveDates(this.database.db, todayInKolkata())
+        : null;
+    return {
+      sheet,
+      problems,
+      attempts,
+      ...(solves && {
+        solvedProblemIds: problems
+          .filter((problem) => solves.has(problemKey(problem.sourceUrl)))
+          .map((problem) => problem.id),
+      }),
+    };
   }
 
   async logSession(input: LogDsaSessionInput) {
@@ -571,6 +623,18 @@ export class PlacementService {
         }
       }
     }
+    const ordered = curriculumRank(sheet.code) < curriculum.length;
+    const measured = ordered
+      ? uniqueQuestions(problems.toSorted(order))
+      : problems;
+    if (ordered) {
+      const allSolves = await canonicalSolveDates(tx, asOfDate);
+      firstSolveDateByProblem.clear();
+      for (const problem of measured) {
+        const date = allSolves.get(problemKey(problem.sourceUrl));
+        if (date) firstSolveDateByProblem.set(problem.id, date);
+      }
+    }
     const uniqueSolvedCount = firstSolveDateByProblem.size;
 
     // Measure 2: flagged problems independently re-solved
@@ -596,9 +660,9 @@ export class PlacementService {
         s.timedScorePct >= sheet.timedSetTargetPct,
     ).length;
 
-    const totalProblems = problems.length;
+    const totalProblems = measured.length;
     const remainingProblems = totalProblems - uniqueSolvedCount;
-    const unsolved = problems.filter(
+    const unsolved = measured.filter(
       (problem) => !firstSolveDateByProblem.has(problem.id),
     );
     // An unconfigured tie between sections has no authoritative next problem.
@@ -673,6 +737,7 @@ export class PlacementService {
         (m) =>
           placementGoalIds.has(m.goalId) &&
           !sheetMilestoneIds.has(m.id) &&
+          (!ordered || !['dsa_batch', 'dsa_question'].includes(m.kind)) &&
           m.status !== 'completed' &&
           m.status !== 'dropped',
       ) ?? null;

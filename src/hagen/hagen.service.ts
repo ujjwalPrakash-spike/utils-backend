@@ -33,6 +33,12 @@ import {
 } from '../planning/planning.repository';
 import { PlanningService } from '../planning/planning.service';
 import { toHalfUnits } from '../planning/date-utils';
+import {
+  canonicalSolveDates,
+  curriculum,
+  curriculumRank,
+  problemKey,
+} from '../placement/placement-curriculum';
 import { describePlacementCadence } from '../planning/placement-cadence';
 import { studyCapacity } from '../planning/study-capacity';
 import { usableBufferDays } from '../planning/usable-buffer';
@@ -777,7 +783,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
               'The available study time changed. Preview the placement plan again.',
             );
           const [sheet] = await tx
-            .select({ id: dsaSheets.id })
+            .select({ id: dsaSheets.id, code: dsaSheets.code })
             .from(dsaSheets)
             .where(eq(dsaSheets.id, cadence.sheetId))
             .for('update');
@@ -790,6 +796,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
             .select({
               id: dsaProblems.id,
               milestoneId: dsaProblems.milestoneId,
+              sourceUrl: dsaProblems.sourceUrl,
             })
             .from(dsaProblems)
             .where(
@@ -798,19 +805,27 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
               ]),
             )
             .for('update');
-          const solved = await tx
-            .selectDistinct({ id: dsaAttempts.problemId })
-            .from(dsaAttempts)
-            .where(
-              and(
-                inArray(dsaAttempts.problemId, ids),
-                inArray(dsaAttempts.outcome, [
-                  'solved_independently',
-                  'solved_with_help',
-                ]),
-                lte(dsaAttempts.actualDate, this.clock.todayKolkata()),
-              ),
-            );
+          const ordered = curriculumRank(sheet.code) < curriculum.length;
+          const canonical = ordered
+            ? await canonicalSolveDates(tx, this.clock.todayKolkata())
+            : null;
+          const solved = canonical
+            ? problems.filter((problem) =>
+                canonical.has(problemKey(problem.sourceUrl)),
+              )
+            : await tx
+                .selectDistinct({ id: dsaAttempts.problemId })
+                .from(dsaAttempts)
+                .where(
+                  and(
+                    inArray(dsaAttempts.problemId, ids),
+                    inArray(dsaAttempts.outcome, [
+                      'solved_independently',
+                      'solved_with_help',
+                    ]),
+                    lte(dsaAttempts.actualDate, this.clock.todayKolkata()),
+                  ),
+                );
           const expected = new Map(
             cadence.problems.map((row) => [row.id, row.milestoneId]),
           );

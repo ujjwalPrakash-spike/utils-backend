@@ -6,7 +6,6 @@ import { ClockService } from '../common/clock.service';
 import { DatabaseService } from '../database/database.service';
 import {
   changeEvents,
-  dsaSheets,
   people,
   socialPlans,
   weeklyReviews,
@@ -41,7 +40,7 @@ export class WeeklyReviewService {
       currentVersion,
       ceChaptersList,
       ceReadiness,
-      sheets,
+      placementSheets,
       openSocialPlans,
       peopleRows,
       postponementEvents,
@@ -49,10 +48,7 @@ export class WeeklyReviewService {
       this.planningRepo.findCurrentPlanVersion(),
       this.ceService.listChapters(),
       this.ceService.getReadinessLevels(),
-      this.database.db
-        .select()
-        .from(dsaSheets)
-        .orderBy(asc(dsaSheets.createdAt)),
+      this.placementService.listSheets(asOfDate),
       this.database.db
         .select()
         .from(socialPlans)
@@ -145,7 +141,12 @@ export class WeeklyReviewService {
     };
 
     // 3. Placement workspace summary
-    const primarySheet = sheets[0] ?? null;
+    const primarySheet =
+      placementSheets.sheets.find(
+        (sheet) => sheet.id === placementSheets.activeSheetId,
+      ) ??
+      placementSheets.sheets.at(-1) ??
+      null;
     const placementSummary = primarySheet
       ? await this.placementService.getSummary(primarySheet.id, asOfDate)
       : null;
@@ -229,7 +230,7 @@ export class WeeklyReviewService {
         if (m.status === 'completed' || m.status === 'dropped') return false;
         const schedule = schedByMilestoneId.get(m.id);
         if (
-          m.kind === 'dsa_batch' &&
+          ['dsa_batch', 'dsa_question'].includes(m.kind) &&
           Number(schedule?.remainingEstimateDays) === 0
         )
           return false;
