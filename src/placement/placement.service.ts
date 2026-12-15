@@ -185,7 +185,11 @@ export class PlacementService {
       (sheet) => curriculumRank(sheet.code) < curriculum.length,
     );
     if (!stages.length)
-      return { sheets: ordered, activeSheetId: null, orderedSheetIds: [] };
+      return {
+        sheets: ordered,
+        activeSheetId: null,
+        orderedSheetIds: [] as string[],
+      };
     const [problems, solved] = await Promise.all([
       this.database.db
         .select()
@@ -742,6 +746,52 @@ export class PlacementService {
           m.status !== 'dropped',
       ) ?? null;
 
+    const remainingMilestones = [
+      ...new Set(
+        unsolved.flatMap((problem) =>
+          problem.milestoneId ? [problem.milestoneId] : [],
+        ),
+      ),
+    ];
+    const head = remainingMilestones.length
+      ? await this.planningRepo.findCurrentPlanVersion(tx)
+      : null;
+    const scheduled = head
+      ? await tx
+          .select({
+            id: milestoneSchedule.milestoneId,
+            due: milestoneSchedule.dueDate,
+            allocated: milestoneSchedule.allocatedDays,
+          })
+          .from(milestoneSchedule)
+          .where(
+            and(
+              eq(milestoneSchedule.planVersionId, head.id),
+              inArray(milestoneSchedule.milestoneId, remainingMilestones),
+            ),
+          )
+      : [];
+    const scheduledIds = new Set(
+      scheduled
+        .filter((row) =>
+          Object.entries(row.allocated).some(
+            ([date, units]) => date >= asOfDate && units > 0,
+          ),
+        )
+        .map((row) => row.id),
+    );
+    const scheduledFinishDate =
+      remainingProblems > 0 &&
+      unsolved.every(
+        (problem) =>
+          problem.milestoneId && scheduledIds.has(problem.milestoneId),
+      )
+        ? (scheduled
+            .map((row) => row.due)
+            .sort()
+            .at(-1) ?? null)
+        : null;
+
     let forecastStatus:
       'projected' | 'no_recent_solves' | 'insufficient_history' =
       'insufficient_history';
@@ -779,6 +829,7 @@ export class PlacementService {
       requiredPacePerWeek,
       estimatedWeeksToFinish,
       estimatedFinishDate,
+      scheduledFinishDate,
       forecastStatus,
       nextCompanionMilestone: companionMilestone
         ? {

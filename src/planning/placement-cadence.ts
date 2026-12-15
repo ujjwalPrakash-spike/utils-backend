@@ -21,6 +21,7 @@ export type PlacementCadence = {
   }>;
   days: Array<{ date: string; questions: string[] }>;
   capacityIncreases?: CapacityIncrease[];
+  wholeSheet?: { title: string; deadline: string; perDay: number };
 };
 
 const cadenceDateFormatter = new Intl.DateTimeFormat('en-IN', {
@@ -35,6 +36,27 @@ function formatCadenceDate(date: string) {
 
 export function describePlacementCadence(cadence: PlacementCadence) {
   const increases = cadence.capacityIncreases ?? [];
+  if (cadence.wholeSheet) {
+    const { title, perDay } = cadence.wholeSheet;
+    const count = cadence.days.reduce(
+      (total, day) => total + day.questions.length,
+      0,
+    );
+    const added = increases.reduce(
+      (total, day) => total + day.capacityUnits - day.previousCapacityUnits,
+      0,
+    );
+    const adjusted = cadence.days.filter(
+      (day) => day.questions.length > perDay,
+    );
+    const adjustment =
+      adjusted.length === 1
+        ? ` One day needs ${adjusted[0].questions.length} questions, on ${formatCadenceDate(adjusted[0].date)}.`
+        : adjusted.length > 1
+          ? ` To hit the deadline, ${adjusted.length} days go above ${perDay}.`
+          : '';
+    return `The proposal schedules all ${count} remaining ${title} questions in order, at a base pace of ${perDay} per study day, finishing on ${formatCadenceDate(cadence.days.at(-1)!.date)}.${adjustment}${added ? ` It adds ${added} study-day units across ${increases.length} dates.` : ''} Review and approve to update the calendar.`;
+  }
   const changes = increases.map((day) => {
     const added = day.capacityUnits - day.previousCapacityUnits;
     const time =

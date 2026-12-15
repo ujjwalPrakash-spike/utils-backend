@@ -163,6 +163,8 @@ export class WeeklyReviewService {
                 ? 'insufficient_history'
                 : 'on_track',
           targetDate: placementSummary.targetDate,
+          sheetTitle: placementSummary.title,
+          scheduledFinishDate: placementSummary.scheduledFinishDate,
           uniqueSolvedCount: placementSummary.uniqueSolvedCount,
           totalProblems: placementSummary.totalProblems,
           recentPacePerWeek: placementSummary.recentPacePerWeek,
@@ -174,6 +176,8 @@ export class WeeklyReviewService {
       : {
           verdict: 'unconfigured',
           targetDate: null,
+          sheetTitle: null,
+          scheduledFinishDate: null,
           uniqueSolvedCount: 0,
           totalProblems: 0,
           recentPacePerWeek: null,

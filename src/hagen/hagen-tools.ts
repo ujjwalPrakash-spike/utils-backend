@@ -45,6 +45,7 @@ import { PlanningRepository } from '../planning/planning.repository';
 import { localDateSchema } from '../planning/planning.schemas';
 import { PlanningService } from '../planning/planning.service';
 import { planPlacementCadence } from '../planning/placement-cadence';
+import { planWholePlacementSheet } from '../planning/whole-placement-sheet';
 import { halfDayUnitsSchema } from '../planning/planning.schemas';
 import { computeSchedule } from '../planning/scheduler';
 import { studyCapacity } from '../planning/study-capacity';
@@ -1849,33 +1850,51 @@ export class HagenTools {
         },
       ),
       list_placement_sheets: read(
-        empty,
-        'List placement practice sheets. Find problem codes by querying dsa_problems and use get_placement_progress for computed progress.',
-        (_args, ctx) => this.placement.listSheets(ctx.asOf),
+        z.object({ includeArchived: z.boolean().optional() }).strict(),
+        'List the active placement sheet and curriculum sequence. Include archived sheets only for explicitly requested history.',
+        async ({ includeArchived }, ctx) => {
+          const result = await this.placement.listSheets(ctx.asOf);
+          return result.orderedSheetIds.length && !includeArchived
+            ? {
+                ...result,
+                sheets: result.sheets.filter((sheet) =>
+                  result.orderedSheetIds.includes(sheet.id),
+                ),
+              }
+            : result;
+        },
       ),
       schedule_placement_cadence: tool(
         z
           .object({
             from: localDateSchema,
             to: localDateSchema,
-            questionsPerDay: z.number().int().min(1).max(4),
+            questionsPerDay: z.number().int().min(1).max(20).optional(),
+            wholeSheet: z.boolean().optional(),
+            strictPace: z.boolean().optional(),
             sheetId: uuid.optional(),
             keepCapacity: z.boolean().optional(),
             propose: z.boolean(),
           })
           .strict(),
-        'Plan the exact number of next unsolved DSA questions per day for the inclusive date range. Each question uses half a study day. On busy study dates the preview includes the extra time needed to keep existing CE and other commitments in place. Set keepCapacity=true only when the user wants to keep their existing study time. The preview also lists the actual questions and any placement batches that need rebooking. Approval applies the plan and extra time together.',
+        'Schedule placement practice. Set wholeSheet=true to plan every unfinished question in the active sheet by the requested date, keeping the source order and using ordinary study days. questionsPerDay is the normal pace for whole sheets and exact for short windows. The whole-sheet preview shows the minimum extra questions on individual days if the deadline needs it. Set strictPace=true when the user explicitly sets a hard daily maximum. Omit it for a deadline-driven whole sheet preview. Each question uses half a study day. Extra capacity is shown for approval. Use propose=false to check feasibility without changes.',
         async (
-          { from, to, questionsPerDay, sheetId, keepCapacity, propose },
+          {
+            from,
+            to,
+            questionsPerDay,
+            wholeSheet,
+            strictPace,
+            sheetId,
+            keepCapacity,
+            propose,
+          },
           ctx,
         ) => {
           const range = diffDays(from, to);
           expect(
-            from >= ctx.asOf &&
-              range >= 0 &&
-              range < 14 &&
-              (range + 1) * questionsPerDay <= 28,
-            'Choose up to 14 current or future days and at most 28 questions.',
+            from >= ctx.asOf && range >= 0 && range <= 730,
+            'Use a current or future date range within two years.',
           );
           const { sheets, activeSheetId, orderedSheetIds, curriculumComplete } =
             await this.placement.listSheets(ctx.asOf);
@@ -1938,19 +1957,43 @@ export class HagenTools {
               if (completed.has(problemKey(problem.sourceUrl)))
                 solved.add(problem.id);
           }
-          const result = planPlacementCadence(
-            this.planning.toSchedulerInput(snapshot),
-            sheet.id,
-            problems,
-            solved,
-            {
+          const full =
+            wholeSheet ??
+            (ordered &&
+              (questionsPerDay == null ||
+                range >= 14 ||
+                (range + 1) * questionsPerDay > 28));
+          expect(
+            full ? ordered : questionsPerDay != null,
+            full
+              ? 'Whole-sheet planning needs an installed placement curriculum.'
+              : 'Specify how many questions you want per day.',
+          );
+          const input = this.planning.toSchedulerInput(snapshot);
+          const wholeResult = full
+            ? planWholePlacementSheet(
+                input,
+                sheet,
+                problems.filter((problem) => !solved.has(problem.id)),
+                {
+                  from,
+                  to,
+                  today: ctx.asOf,
+                  perDay: questionsPerDay,
+                  keepCapacity,
+                  strictPace,
+                },
+              )
+            : null;
+          const result =
+            wholeResult ??
+            planPlacementCadence(input, sheet.id, problems, solved, {
               from,
               to,
               today: ctx.asOf,
-              perDay: questionsPerDay,
+              perDay: questionsPerDay!,
               keepCapacity,
-            },
-          );
+            });
           if (ordered && result.output && result.cadence) {
             const dueDates = new Map(
               result.output.milestones.map((row) => [
@@ -1998,13 +2041,44 @@ export class HagenTools {
               'Some milestone batches are shared with another placement sheet. Review those links before changing the cadence.',
             );
           }
-          const label = `Schedule ${questionsPerDay} placement ${questionsPerDay === 1 ? 'question' : 'questions'} a day from ${from} to ${to}`;
+          const label = full
+            ? `Finish ${sheet.title} by ${result.cadence?.days.at(-1)?.date ?? to}`
+            : `Schedule ${questionsPerDay} placement ${questionsPerDay === 1 ? 'question' : 'questions'} a day from ${from} to ${to}`;
           const data = {
             label,
             feasible: Boolean(result.output),
             conflicts: result.conflicts,
-            days: result.cadence?.days,
-            capacityIncreases: result.cadence?.capacityIncreases,
+            sheet: sheet.title,
+            deadline: to,
+            finishDate: result.cadence?.days.at(-1)?.date,
+            ...(full
+              ? {
+                  scheduledQuestions: result.cadence?.problems.length,
+                  studyDays: wholeResult?.availableStudyDays,
+                  baseQuestionsPerStudyDay: result.cadence?.wholeSheet?.perDay,
+                  peakQuestionsPerStudyDay: result.cadence
+                    ? Math.max(
+                        ...result.cadence.days.map(
+                          (day) => day.questions.length,
+                        ),
+                      )
+                    : wholeResult?.requiredPerDay,
+                  maxByDeadlineAtRequestedPace: wholeResult?.maxByDeadline,
+                  abovePaceDays: result.cadence?.days.filter(
+                    (day) =>
+                      day.questions.length >
+                      (result.cadence?.wholeSheet?.perDay ?? 0),
+                  ).length,
+                  extraStudyDays: result.cadence?.capacityIncreases?.reduce(
+                    (total, day) =>
+                      total + day.capacityUnits - day.previousCapacityUnits,
+                    0,
+                  ),
+                }
+              : {
+                  days: result.cadence?.days,
+                  capacityIncreases: result.cadence?.capacityIncreases,
+                }),
           };
           if (!propose || !result.output || !result.cadence) return { data };
           const before = new Map(
@@ -2053,9 +2127,30 @@ export class HagenTools {
         },
       ),
       get_placement_progress: read(
-        z.object({ sheetId: uuid }).strict(),
-        'Read placement solved/attempted totals and progress for one sheet.',
-        ({ sheetId }, ctx) => this.placement.getSummary(sheetId, ctx.asOf),
+        z
+          .object({
+            sheetId: uuid.optional(),
+            includeArchived: z.boolean().optional(),
+          })
+          .strict(),
+        'Read progress and the scheduled finish of the active placement sheet. Omit sheetId for general DSA and placement questions. Set includeArchived=true only for explicitly requested history.',
+        async ({ sheetId, includeArchived }, ctx) => {
+          const { sheets, activeSheetId, orderedSheetIds } =
+            await this.placement.listSheets(ctx.asOf);
+          const id =
+            sheetId ??
+            activeSheetId ??
+            sheets.find((sheet) => !sheet.isFixture)?.id ??
+            sheets[0]?.id;
+          expect(id, 'There is no placement sheet yet.');
+          expect(
+            !orderedSheetIds.length ||
+              orderedSheetIds.includes(id) ||
+              includeArchived,
+            'That is an archived sheet. Omit sheetId to read the active placement sheet.',
+          );
+          return this.placement.getSummary(id, ctx.asOf);
+        },
       ),
       log_placement_session: tool(
         placementSchemas.logDsaSessionSchema

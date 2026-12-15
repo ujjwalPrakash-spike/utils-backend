@@ -39,6 +39,7 @@ import {
   curriculumRank,
   problemKey,
 } from '../placement/placement-curriculum';
+import { PlacementService } from '../placement/placement.service';
 import { describePlacementCadence } from '../planning/placement-cadence';
 import { studyCapacity } from '../planning/study-capacity';
 import { usableBufferDays } from '../planning/usable-buffer';
@@ -130,6 +131,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
     private readonly planningRepo: PlanningRepository,
     private readonly planningService: PlanningService,
     private readonly tools: HagenTools,
+    private readonly placement: PlacementService,
     private readonly config: AppConfigService,
     private readonly clock: ClockService,
     @Inject(GEMINI_ADAPTER) private readonly geminiAdapter: GeminiAdapter,
@@ -1361,7 +1363,7 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
       description: tool.description,
       parameters: z.toJSONSchema(tool.schema, { io: 'input' }),
     }));
-    const [turns, preferences] = await Promise.all([
+    const [turns, preferences, placement] = await Promise.all([
       this.conversation(run),
       this.database.db
         .select({
@@ -1378,7 +1380,11 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
         )
         .orderBy(desc(hagenMemory.updatedAt))
         .limit(12),
+      this.placement.listSheets(run.contextCutoff),
     ]);
+    const activePlacement = placement.sheets.find(
+      (sheet) => sheet.id === placement.activeSheetId,
+    );
     const controller = new AbortController();
     const deadline = AbortSignal.timeout(80_000);
     const signal = AbortSignal.any([deadline, controller.signal]);
@@ -1437,6 +1443,14 @@ export class HagenService implements OnModuleInit, OnModuleDestroy {
           today: run.contextCutoff,
           trigger: run.trigger,
           requestFields: run.preparedRequest,
+          activePlacement: activePlacement
+            ? {
+                id: activePlacement.id,
+                title: activePlacement.title,
+                targetDate: activePlacement.targetDate,
+                curriculumComplete: placement.curriculumComplete,
+              }
+            : null,
           conversation: boundedJson(turns, 8_000),
           preferences: boundedJson(preferences, 2500),
         },
