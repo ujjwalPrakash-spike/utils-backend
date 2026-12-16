@@ -11,7 +11,7 @@
     "start": "nest start",
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
-    "start:prod": "node dist/main",
+    "start:prod": "node dist/src/main.js",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
     "test": "jest",
     "test:watch": "jest --watch",
@@ -21,7 +21,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "ts-node -r tsconfig-paths/register src/database/migrate.ts",
     "owner:provision": "ts-node -r tsconfig-paths/register src/cli/provision-owner.ts",
-    "owner:reset": "ts-node -r tsconfig-paths/register src/cli/reset-owner.ts"
+    "owner:reset": "ts-node -r tsconfig-paths/register src/cli/reset-owner.ts",
+    "seed:demo": "ts-node -r tsconfig-paths/register src/cli/seed-demo.ts"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

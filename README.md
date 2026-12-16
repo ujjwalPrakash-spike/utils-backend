@@ -1,98 +1,72 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# Dockstation
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+A personal study planner for civil engineering prep, placement practice, and social commitments. It brings progress and deadlines into one calendar. Hagen, the optional Gemini-powered assistant, can explain the plan and preview calendar changes for you to approve.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+The backend uses NestJS, PostgreSQL, and Drizzle. The browser app uses Next.js. Hagen uses LangGraph and the Google GenAI SDK.
 
-## Description
+## Quick start
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
-
-## Project setup
+Use Node.js 24 with npm, Git, and Docker Compose. If you downloaded the source ZIP, skip the clone commands and open the extracted `Dockstation` directory.
 
 ```bash
-$ npm install
+mkdir Dockstation
+cd Dockstation
+git clone https://github.com/ujjwalPrakash-spike/utils-backend.git utils
+git clone https://github.com/ujjwalPrakash-spike/Dockstation.git dockstation-frontend
 ```
 
-## Compile and run the project
+### 1. Start the backend
+
+From the `Dockstation` directory:
 
 ```bash
-# development
-$ npm run start
-
-# watch mode
-$ npm run start:dev
-
-# production mode
-$ npm run start:prod
+cd utils
+npm ci
+cp .env.example .env
 ```
 
-## Run tests
+Set `POSTGRES_PASSWORD` in `.env` to a local password before starting PostgreSQL. Add your Gemini API key to `GEMINI_API_KEY` to enable Hagen. Set `GEMINI_MODEL` to a model available to your key if needed. Manual planning and progress tracking work with an empty key.
 
 ```bash
-# unit tests
-$ npm run test
-
-# e2e tests
-$ npm run test:e2e
-
-# test coverage
-$ npm run test:cov
+docker compose up -d --wait postgres
+npm run db:migrate
+npm run owner:provision
+npm run seed:demo
+npm run start:dev
 ```
 
-## Deployment
+The password prompt requires an interactive terminal. Use the password you enter there to sign in. The demo creates a sample workspace on an empty database. Skip `npm run seed:demo` if you want to create your own plan from scratch.
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+### 2. Start the frontend
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+In a second terminal, open the `Dockstation` directory and run:
 
 ```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+cd dockstation-frontend
+npm ci
+cp .env.example .env.local
+npm run dev -- --hostname 127.0.0.1 --port 3001
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+Open [http://127.0.0.1:3001](http://127.0.0.1:3001). The frontend proxies same-origin API requests to the backend on port 3000.
 
-## Resources
+### 3. Try the workflow
 
-Check out a few resources that may come in handy when working with NestJS:
+- In **CE Prep**, open Statics and log a lecture.
+- In **Placement Prep**, open the sample DSA sheet and tick off a solved question.
+- Open **Calendar** to see the study blocks and buffer days. Open **Social Life** to add a contact or plan.
+- With Gemini enabled, ask **Hagen** “What should I work on this week?” For a calendar change, try “Plan one placement question tomorrow.” Review the proposal before using **Apply**.
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+See the [usage guide](docs/usage.md) for setting up your own plan, the API entry points, and troubleshooting.
 
-## Support
+## Development checks
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+```bash
+npm test -- --runInBand
+npm run test:e2e
+npm run build
+```
 
-## Stay in touch
+Run these from `utils`. The end-to-end suite uses the separate database named by `POSTGRES_TEST_DB`. The Compose initialization script creates the default `dockstation_test` database on a fresh volume.
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+Keep `.env` and database backups local. With Hagen enabled, Gemini receives prompts and the workspace context needed to answer them.
